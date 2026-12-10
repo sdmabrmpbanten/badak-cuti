@@ -16157,135 +16157,1557 @@
       setTimeout(() => enforceMaxTglPengajuan(false), 150);
     })();
   </script>
-<script>
-(function initBadakCutiAppsScriptAutoLoginV2() {
-  'use strict';
+  <!-- =====================================================================
+       MODUL ATURAN KHUSUS PPL:
+       1. PENOMORAN OLEH ATASAN LANGSUNG SETELAH DISETUJUI PEJABAT (BAG. VIII)
+       2. UNDUH PDF (A4) OLEH PEMOHON PPL SETELAH DIBERI NOMOR (TANPA CETAK)
+       ===================================================================== -->
+  <script>
+    (function () {
+      'use strict';
 
-  var hasAutoSubmitted = false;
+      let pendingAtasanPplNoSurat = null;
+      let isExportingPplPdf = false;
 
-  // Isi nilai input secara aman agar terdeteksi baik oleh HTML biasa maupun React
-  function setInputValueSafely(inputEl, value) {
-    try {
-      var descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-      if (descriptor && typeof descriptor.set === 'function') {
-        descriptor.set.call(inputEl, value);
-      } else {
-        inputEl.value = value;
+      function esc(str) {
+        if (typeof window.escapeHtml === 'function') return window.escapeHtml(str);
+        return String(str || '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
       }
-    } catch (_) {
-      inputEl.value = value;
-    }
-    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-  }
 
-  function findNipInput() {
-    var inputs = Array.from(document.querySelectorAll('input'));
-    return inputs.find(function (el) {
-      if (el.offsetParent === null) return false; // pastikan terlihat di layar
-      var ph = (el.getAttribute('placeholder') || '').toLowerCase();
-      var id = (el.id || '').toLowerCase();
-      var name = (el.name || '').toLowerCase();
-      return ph.includes('nip') || id.includes('nip') || name.includes('nip');
-    }) || null;
-  }
+      function toast(msg, type) {
+        if (typeof window.showToast === 'function') window.showToast(msg, type);
+        else alert(msg);
+      }
 
-  function findLoginButton() {
-    var buttons = Array.from(document.querySelectorAll('button'));
-    return buttons.find(function (btn) {
-      if (btn.offsetParent === null) return false;
-      return (btn.textContent || '').toLowerCase().includes('masuk pegawai');
-    }) || null;
-  }
+      function normNip(val) {
+        if (typeof window.normalizeNip === 'function') return window.normalizeNip(val);
+        return String(val || '').replace(/[^0-9a-zA-Z]/g, '').toLowerCase().trim();
+      }
 
-  function isSyncFinished() {
-    var bodyText = (document.body.textContent || '').toLowerCase();
-    return (
-      bodyText.includes('live sync aktif') ||
-      bodyText.includes('data pegawai terdaftar') ||
-      bodyText.includes('masuk ke portal badak cuti')
-    );
-  }
+      function cleanNoSurat(rawNo) {
+        return String(rawNo || '').replace(/^no\.?\s*:?\s*/i, '').trim();
+      }
 
-  function triggerAutoLogin(nipValue) {
-    if (hasAutoSubmitted) return;
-    var cleanNip = String(nipValue || '').replace(/\D/g, '');
-    if (cleanNip.length < 15) return;
+      function hasValidNoSurat(rec) {
+        return Boolean(cleanNoSurat(rec && rec.noSurat));
+      }
 
-    var attempts = 0;
-    var maxAttempts = 60; // Tunggu maksimal 24 detik hingga sinkronisasi selesai
+      function isPejabatApproved(rec) {
+        return String((rec && rec.statusPejabat) || '').toUpperCase().trim() === 'DISETUJUI';
+      }
 
-    function waitAndSubmit() {
-      attempts++;
-      var inputEl = findNipInput();
-      var btn = findLoginButton();
+      function isPplRecord(rec) {
+        if (!rec) return false;
+        if (rec.sumberSheet && /ppl/i.test(String(rec.sumberSheet))) return true;
+        if (typeof appState !== 'undefined' && Array.isArray(appState.pegawai)) {
+          const cNip = normNip(rec.nip);
+          const emp = appState.pegawai.find(p =>
+            (p.id && rec.pegawaiId && p.id === rec.pegawaiId) ||
+            (cNip && normNip(p.nip || p.colB) === cNip)
+          );
+          if (emp && /ppl/i.test(String(emp.sumberSheet || ''))) return true;
+        }
+        return /^PPL-/i.test(String(rec.pegawaiId || ''));
+      }
 
-      // Hanya klik jika halaman login & input NIP benar-benar sudah tampil dan data siap
-      if (inputEl && btn && isSyncFinished()) {
-        hasAutoSubmitted = true;
-        setInputValueSafely(inputEl, cleanNip);
-        setTimeout(function () {
-          try {
-            btn.click();
-          } catch (err) {
-            console.error('[BADAK Cuti AutoLogin] Gagal klik tombol:', err);
+      function isSavedRecord(rec) {
+        return Boolean(
+          rec &&
+          rec.id &&
+          typeof appState !== 'undefined' &&
+          Array.isArray(appState.cuti) &&
+          appState.cuti.some(c => c.id === rec.id)
+        );
+      }
+
+      function canAtasanNumberPpl(rec) {
+        if (typeof appState === 'undefined' || appState.isAdmin || !appState.loggedInUser) return false;
+        if (!isPplRecord(rec) || !isSavedRecord(rec)) return false;
+        if (typeof window.isRecordForSupervisor !== 'function') return false;
+        return Boolean(window.isRecordForSupervisor(rec, appState.loggedInUser));
+      }
+
+      function canPplUserDownloadPdf(rec) {
+        if (typeof appState === 'undefined' || appState.isAdmin || !appState.loggedInUser) return false;
+        if (!isPplRecord(rec) || !isSavedRecord(rec)) return false;
+        if (typeof window.isOwnedByLoggedInUser !== 'function') return false;
+        return Boolean(
+          window.isOwnedByLoggedInUser(rec) &&
+          isPejabatApproved(rec) &&
+          hasValidNoSurat(rec)
+        );
+      }
+
+      /* -------------------------------------------------------------------
+         1. PENOMORAN PPL OLEH ATASAN LANGSUNG DI TAB PRATINJAU (#tab-pdf)
+         ------------------------------------------------------------------- */
+      function ensurePplAtasanPdfNoSuratBar() {
+        const pdfTab = document.getElementById('tab-pdf');
+        const previewWrapper = document.getElementById('pdf-preview-wrapper');
+        if (!pdfTab || !previewWrapper) return null;
+
+        let bar = document.getElementById('pdf-nosurat-ppl-atasan-bar');
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.id = 'pdf-nosurat-ppl-atasan-bar';
+          bar.className = 'hidden bg-white rounded-2xl border-2 border-sky-200 px-4 sm:px-5 py-3.5 shadow-sm';
+          bar.innerHTML = `
+            <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div class="flex items-start gap-2.5 min-w-0">
+                <div id="pdf-ppl-ns-icon-wrap" class="w-9 h-9 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center shrink-0">
+                  <i class="fa-solid fa-hashtag"></i>
+                </div>
+                <div class="min-w-0">
+                  <div class="text-xs font-extrabold text-slate-900 flex items-center flex-wrap gap-1.5">
+                    <span>Penomoran Surat Cuti PPL (Atasan Langsung)</span>
+                    <span id="pdf-ppl-ns-pill" class="text-[10px] font-extrabold px-2 py-0.5 rounded-full"></span>
+                  </div>
+                  <p id="pdf-ppl-ns-helper" class="text-[11px] text-slate-500 mt-0.5"></p>
+                </div>
+              </div>
+
+              <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full md:w-auto">
+                <div class="relative flex-1 sm:w-72">
+                  <span class="text-xs font-bold text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 select-none">No.</span>
+                  <input
+                    type="text"
+                    id="pdf-ppl-ns-input"
+                    placeholder="Contoh: B-123/KP.070/H.10/12/2026"
+                    class="w-full pl-10 pr-3 py-2 text-xs font-semibold rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-[#166534]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  id="pdf-ppl-ns-save-btn"
+                  onclick="savePplNoSuratFromPdfTab()"
+                  class="px-4 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm whitespace-nowrap cursor-pointer"
+                >
+                  <i class="fa-solid fa-floppy-disk"></i>
+                  <span>Simpan No. Surat</span>
+                </button>
+              </div>
+            </div>
+          `;
+          previewWrapper.parentNode.insertBefore(bar, previewWrapper);
+        }
+        return bar;
+      }
+
+      async function savePplNoSuratCommon(cutiId, rawNoSurat) {
+        if (typeof appState === 'undefined' || !Array.isArray(appState.cuti)) return false;
+        const existing = appState.cuti.find(c => c.id === cutiId);
+        if (!existing) {
+          toast('Data cuti tidak ditemukan di Spreadsheet.', 'warning');
+          return false;
+        }
+        if (!canAtasanNumberPpl(existing)) {
+          toast('Anda tidak memiliki kewenangan mengisi nomor surat untuk pengajuan PPL ini.', 'error');
+          return false;
+        }
+        if (!isPejabatApproved(existing)) {
+          toast('Nomor surat PPL hanya dapat diisi setelah disetujui Pejabat yang Berwenang (Bagian VIII = DISETUJUI).', 'warning');
+          return false;
+        }
+
+        const noSuratClean = cleanNoSurat(rawNoSurat);
+        if (!noSuratClean) {
+          toast('Mohon masukkan Nomor Surat terlebih dahulu.', 'warning');
+          return false;
+        }
+
+        const updated = Object.assign({}, existing, {
+          noSurat: noSuratClean,
+          _preserveEmptyTtd: true,
+        });
+
+        const ok = await window.postToSpreadsheetAndResync(
+          'saveCuti',
+          updated,
+          'Menyimpan Nomor Surat PPL ke Google Spreadsheet...'
+        );
+        if (ok) {
+          const refreshed = appState.cuti.find(c => c.id === cutiId) || updated;
+          if (appState.currentPreviewRecord && appState.currentPreviewRecord.id === cutiId) {
+            appState.currentPreviewRecord = refreshed;
           }
-        }, 250);
-        return;
+          if (appState.activeTab === 'pdf' && typeof window.renderPdfTab === 'function') {
+            window.renderPdfTab();
+          }
+          toast(`Nomor surat "${noSuratClean}" berhasil disimpan. Pemohon PPL kini dapat mengunduh PDF (A4).`, 'success');
+        }
+        return ok;
       }
 
-      if (attempts < maxAttempts) {
-        setTimeout(waitAndSubmit, 400);
+      window.savePplNoSuratFromPdfTab = async function () {
+        const rec = typeof appState !== 'undefined' ? appState.currentPreviewRecord : null;
+        if (!rec || !rec.id) return;
+        const inp = document.getElementById('pdf-ppl-ns-input');
+        await savePplNoSuratCommon(rec.id, inp ? inp.value : '');
+      };
+
+      /* -------------------------------------------------------------------
+         2. SESUAIKAN PANEL NOMOR SURAT ADMIN UNTUK DATA PPL DI #tab-pdf
+         ------------------------------------------------------------------- */
+      function syncAdminPdfBarForPpl(rec) {
+        if (typeof appState === 'undefined' || !appState.isAdmin) return;
+        if (!rec || !isPplRecord(rec)) return;
+
+        const bar = document.getElementById('pdf-nosurat-admin-bar');
+        if (!bar || bar.classList.contains('hidden')) return;
+
+        const approvedBag8 = isPejabatApproved(rec);
+        const inp = document.getElementById('pdf-ns-input');
+        const btn = document.getElementById('pdf-ns-save-btn');
+        const pill = document.getElementById('pdf-ns-status-pill');
+        const helper = document.getElementById('pdf-ns-helper');
+        const iconWrap = document.getElementById('pdf-ns-icon-wrap');
+
+        if (!approvedBag8) {
+          if (pill) {
+            pill.textContent = 'Khusus PPL • Menunggu Persetujuan Pejabat (Bag. VIII)';
+            pill.className = 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800';
+          }
+          if (helper) {
+            helper.textContent = 'Khusus pegawai PPL, penomoran dilakukan oleh Atasan Langsung setelah disetujui Pejabat yang Berwenang (Bagian VIII).';
+          }
+          if (iconWrap) {
+            iconWrap.className = 'w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0';
+          }
+          if (inp) {
+            inp.disabled = true;
+            inp.classList.add('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+          }
+          if (btn) {
+            btn.disabled = true;
+            btn.classList.add('opacity-50', 'cursor-not-allowed');
+            btn.classList.remove('cursor-pointer');
+          }
+        } else {
+          if (pill) {
+            pill.textContent = hasValidNoSurat(rec)
+              ? 'PPL • Sudah Diberi Nomor Atasan'
+              : 'Khusus PPL • Menunggu Penomoran Atasan Langsung';
+            pill.className = hasValidNoSurat(rec)
+              ? 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-[#14532d]'
+              : 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800';
+          }
+          if (helper) {
+            helper.textContent = 'Penomoran surat PPL dilakukan oleh Atasan Langsung setelah Bagian VIII disetujui (Admin dapat memantau/membantu koreksi bila perlu).';
+          }
+          if (iconWrap) {
+            iconWrap.className = 'w-9 h-9 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center shrink-0';
+          }
+          if (inp) {
+            inp.disabled = false;
+            inp.classList.remove('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+          }
+          if (btn) {
+            btn.disabled = false;
+            btn.classList.remove('opacity-50', 'cursor-not-allowed');
+            btn.classList.add('cursor-pointer');
+          }
+        }
       }
-    }
 
-    waitAndSubmit();
-  }
+      /* -------------------------------------------------------------------
+         3. TOMBOL UNDUH PDF (A4) KHUSUS PEMOHON PPL (TANPA CETAK)
+         ------------------------------------------------------------------- */
+      function ensurePplUserDownloadButton() {
+        const userActions = document.getElementById('pdf-user-preview-actions');
+        if (!userActions) return null;
 
-  function startHelper() {
-    // Prioritas 1: Baca parameter ?nip= via API resmi Google Apps Script
-    if (
-      window.google &&
-      window.google.script &&
-      window.google.script.url &&
-      typeof window.google.script.url.getLocation === 'function'
-    ) {
-      window.google.script.url.getLocation(function (location) {
-        var paramNip = (location && location.parameter && location.parameter.nip)
-          ? String(location.parameter.nip).replace(/\D/g, '')
-          : '';
-        if (paramNip.length >= 15) {
-          triggerAutoLogin(paramNip);
+        let btn = document.getElementById('btn-ppl-user-download-pdf');
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.id = 'btn-ppl-user-download-pdf';
+          btn.onclick = () => window.downloadPplUserPdfA4(appState && appState.currentPreviewRecord);
+          btn.className = 'hidden px-4 py-2.5 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-1.5 cursor-pointer';
+          btn.innerHTML = '<i class="fa-solid fa-download"></i><span>Unduh PDF (A4)</span>';
+          userActions.appendChild(btn);
+        }
+        return btn;
+      }
+
+      function syncPdfTabPplRules() {
+        const rec = typeof appState !== 'undefined' ? appState.currentPreviewRecord : null;
+
+        // A. Bar penomoran PPL khusus Atasan Langsung
+        const atasanBar = ensurePplAtasanPdfNoSuratBar();
+        if (atasanBar) {
+          if (canAtasanNumberPpl(rec)) {
+            atasanBar.classList.remove('hidden');
+            const approvedBag8 = isPejabatApproved(rec);
+            const inp = document.getElementById('pdf-ppl-ns-input');
+            const btn = document.getElementById('pdf-ppl-ns-save-btn');
+            const pill = document.getElementById('pdf-ppl-ns-pill');
+            const helper = document.getElementById('pdf-ppl-ns-helper');
+            const iconWrap = document.getElementById('pdf-ppl-ns-icon-wrap');
+
+            if (inp) inp.value = cleanNoSurat(rec.noSurat);
+
+            if (approvedBag8) {
+              if (pill) {
+                pill.textContent = hasValidNoSurat(rec)
+                  ? 'Sudah Diberi Nomor • PDF Pemohon Aktif'
+                  : 'Disetujui Pejabat (Bag. VIII) • Siap Diberi Nomor';
+                pill.className = 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-[#14532d]';
+              }
+              if (helper) {
+                helper.textContent = 'Isi nomor surat lalu klik Simpan. Setelah diberi nomor, pemohon PPL dapat mengunduh PDF (A4).';
+              }
+              if (iconWrap) iconWrap.className = 'w-9 h-9 rounded-xl bg-emerald-50 text-[#14532d] flex items-center justify-center shrink-0';
+              if (inp) {
+                inp.disabled = false;
+                inp.classList.remove('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+              }
+              if (btn) {
+                btn.disabled = false;
+                btn.classList.remove('opacity-50', 'cursor-not-allowed');
+                btn.classList.add('cursor-pointer');
+              }
+            } else {
+              if (pill) {
+                pill.textContent = 'Menunggu Persetujuan Pejabat (Bag. VIII)';
+                pill.className = 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800';
+              }
+              if (helper) {
+                helper.textContent = 'Terkunci: Penomoran surat PPL dapat dilakukan setelah disetujui Pejabat yang Berwenang (Bagian VIII = DISETUJUI).';
+              }
+              if (iconWrap) iconWrap.className = 'w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0';
+              if (inp) {
+                inp.disabled = true;
+                inp.classList.add('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+              }
+              if (btn) {
+                btn.disabled = true;
+                btn.classList.add('opacity-50', 'cursor-not-allowed');
+                btn.classList.remove('cursor-pointer');
+              }
+            }
+          } else {
+            atasanBar.classList.add('hidden');
+          }
+        }
+
+        // B. Sesuaikan info bar Admin jika sedang membuka surat PPL
+        syncAdminPdfBarForPpl(rec);
+
+        // C. Tombol Unduh PDF (A4) khusus Pemohon PPL (TANPA tombol Cetak)
+        const dlBtn = ensurePplUserDownloadButton();
+        const userActions = document.getElementById('pdf-user-preview-actions');
+        const infoSpan = userActions ? userActions.querySelector('span') : null;
+
+        if (!appState || appState.isAdmin) {
+          if (dlBtn) dlBtn.classList.add('hidden');
+          return;
+        }
+
+        // Pastikan tombol Cetak Admin selalu tersembunyi untuk non-admin
+        const adminActions = document.getElementById('pdf-admin-actions');
+        if (adminActions) adminActions.classList.add('hidden');
+
+        const allowDownload = canPplUserDownloadPdf(rec);
+        if (dlBtn) dlBtn.classList.toggle('hidden', !allowDownload);
+
+        if (infoSpan) {
+          if (allowDownload) {
+            infoSpan.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[#14532d] text-xs font-bold';
+            infoSpan.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-600"></i><span>Surat Cuti PPL Siap Diunduh (PDF A4)</span>';
+          } else if (rec && isSavedRecord(rec) && isPplRecord(rec) && typeof window.isOwnedByLoggedInUser === 'function' && window.isOwnedByLoggedInUser(rec)) {
+            const msg = !isPejabatApproved(rec)
+              ? 'Menunggu persetujuan Pejabat Berwenang (Bag. VIII) & penomoran Atasan untuk unduh PDF'
+              : 'Menunggu penomoran surat oleh Atasan Langsung agar tombol Unduh PDF (A4) aktif';
+            infoSpan.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold';
+            infoSpan.innerHTML = `<i class="fa-solid fa-clock text-amber-600"></i><span>${esc(msg)}</span>`;
+          } else {
+            infoSpan.className = 'inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold';
+            infoSpan.innerHTML = '<i class="fa-solid fa-eye text-[#14532d]"></i><span>Mode Pratinjau Saja (Cetak/Unduh Khusus Admin)</span>';
+          }
+        }
+      }
+
+      /* -------------------------------------------------------------------
+         4. KOLOM PENOMORAN PPL DI MODAL PERSETUJUAN ATASAN (#status-modal)
+         ------------------------------------------------------------------- */
+      function ensureAtasanPplNoSuratInModal() {
+        const modalForm = document.querySelector('#status-modal form');
+        const pejabatSec = document.getElementById('sm-pejabat-section');
+        if (!modalForm || !pejabatSec) return null;
+
+        let wrap = document.getElementById('sm-ppl-nosurat-atasan-wrap');
+        if (!wrap) {
+          wrap = document.createElement('div');
+          wrap.id = 'sm-ppl-nosurat-atasan-wrap';
+          wrap.className = 'hidden space-y-2.5 rounded-xl border-2 border-sky-200 p-4 bg-sky-50/50';
+          wrap.innerHTML = `
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <label for="sm-ppl-no-surat" class="block text-xs font-extrabold text-sky-950">
+                <i class="fa-solid fa-hashtag mr-1 text-sky-700"></i>
+                PENOMORAN SURAT CUTI PPL (ATASAN LANGSUNG)
+              </label>
+              <span id="sm-ppl-ns-pill" class="text-[10px] font-extrabold px-2 py-0.5 rounded-full"></span>
+            </div>
+
+            <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <div class="relative flex-1">
+                <span class="text-xs font-bold text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 select-none">No.</span>
+                <input
+                  type="text"
+                  id="sm-ppl-no-surat"
+                  placeholder="Contoh: B-123/KP.070/H.10/12/2026"
+                  class="w-full pl-10 pr-3 py-2 text-xs font-semibold rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#166534]"
+                />
+              </div>
+              <button
+                type="button"
+                id="sm-ppl-ns-quick-save"
+                onclick="savePplNoSuratFromStatusModal()"
+                class="px-3.5 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <i class="fa-solid fa-floppy-disk"></i>
+                <span>Simpan Nomor</span>
+              </button>
+            </div>
+            <p id="sm-ppl-ns-hint" class="text-[11px] leading-relaxed"></p>
+          `;
+          pejabatSec.insertAdjacentElement('afterend', wrap);
+        }
+        return wrap;
+      }
+
+      function syncAdminModalNoSuratForPpl(rec) {
+        if (typeof appState === 'undefined' || !appState.isAdmin) return;
+        if (!rec || !isPplRecord(rec)) return;
+
+        const inp = document.getElementById('sm-no-surat');
+        const hint = document.getElementById('sm-no-surat-hint');
+        const stPejabatEl = document.getElementById('sm-status-pejabat');
+        const lbl = document.querySelector('label[for="sm-no-surat"]');
+        if (!inp || !stPejabatEl) return;
+
+        if (lbl) {
+          lbl.textContent = 'Nomor Surat Cuti PPL (Utama oleh Atasan Langsung Setelah Bagian VIII Disetujui)';
+        }
+
+        const approvedBag8 = String(stPejabatEl.value || '').toUpperCase().trim() === 'DISETUJUI';
+        inp.disabled = !approvedBag8;
+        if (approvedBag8) {
+          inp.classList.remove('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+          inp.classList.add('bg-white');
+          if (hint) {
+            hint.textContent = 'Bagian VIII sudah DISETUJUI. Atasan Langsung kini dapat mengisi Nomor Surat PPL (Admin dapat membantu koreksi bila perlu).';
+            hint.className = 'text-[11px] text-sky-800 font-medium';
+          }
+        } else {
+          inp.classList.add('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+          inp.classList.remove('bg-white');
+          if (hint) {
+            hint.textContent = 'Terkunci khusus PPL: Penomoran baru aktif setelah Bagian VIII berstatus DISETUJUI.';
+            hint.className = 'text-[11px] text-amber-700 font-medium';
+          }
+        }
+      }
+
+      window.savePplNoSuratFromStatusModal = async function () {
+        const id = document.getElementById('sm-id')?.value || '';
+        const inp = document.getElementById('sm-ppl-no-surat');
+        if (!id || !inp) return;
+        const ok = await savePplNoSuratCommon(id, inp.value);
+        if (ok && typeof window.closeStatusModal === 'function') {
+          window.closeStatusModal();
+        }
+      };
+
+      window.openPplNoSuratModal = function (cutiId) {
+        if (typeof window.openStatusModal !== 'function') return;
+        window.openStatusModal(cutiId);
+        setTimeout(() => {
+          const inp = document.getElementById('sm-ppl-no-surat');
+          if (inp && !inp.disabled) {
+            inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            inp.focus();
+          }
+        }, 80);
+      };
+
+      /* -------------------------------------------------------------------
+         5. MESIN UNDUH PDF A4 KHUSUS PEMOHON PPL (1 HALAMAN, TANPA CETAK)
+         ------------------------------------------------------------------- */
+      function extractDriveId(url) {
+        const s = String(url || '').trim();
+        const m1 = s.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/);
+        if (m1) return m1[1];
+        const m2 = s.match(/drive\.google\.com\/(?:open|uc|thumbnail)\?.*id=([a-zA-Z0-9_-]{10,})/);
+        if (m2) return m2[1];
+        const m3 = s.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]{10,})/);
+        if (m3) return m3[1];
+        return '';
+      }
+
+      function waitAllImages(rootEl) {
+        const imgs = Array.from(rootEl.querySelectorAll('img'));
+        return Promise.all(imgs.map(img => new Promise(resolve => {
+          if (img.complete && img.naturalWidth > 0) return resolve();
+          const timer = setTimeout(resolve, 4500);
+          img.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
+          img.addEventListener('error', () => { clearTimeout(timer); resolve(); }, { once: true });
+        })));
+      }
+
+      async function ensureTtdsLoadedForRecord(rec) {
+        if (!rec || !rec.id || typeof SCRIPT_URL === 'undefined' || !SCRIPT_URL) return rec;
+        const needsFetch = !rec._pplTtdFetched && (
+          rec.hasTtdPemohon || rec.hasTtdAtasan || rec.hasTtdPejabat ||
+          (!rec.ttdPemohon && !rec.ttdAtasan && !rec.ttdPejabat)
+        );
+        if (!needsFetch) return rec;
+
+        try {
+          const sep = SCRIPT_URL.includes('?') ? '&' : '?';
+          const res = await fetch(`${SCRIPT_URL}${sep}action=getCutiTtd&id=${encodeURIComponent(rec.id)}&_ts=${Date.now()}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+          if (res.ok) {
+            const json = await res.json();
+            if (json && json.status === 'ok') {
+              rec.ttdPemohon = String(json.ttdPemohon || rec.ttdPemohon || '').trim();
+              rec.ttdAtasan = String(json.ttdAtasan || rec.ttdAtasan || '').trim();
+              rec.ttdPejabat = String(json.ttdPejabat || rec.ttdPejabat || '').trim();
+              rec._pplTtdFetched = true;
+              if (rec.ttdPemohon && appState && appState.savedSignatures) {
+                appState.savedSignatures[rec.id] = rec.ttdPemohon;
+              }
+            }
+          }
+        } catch (_) {}
+        return rec;
+      }
+
+      async function ensureSafeLogoInClone(clone) {
+        const logoImg = clone.querySelector('.kop-table img') || clone.querySelector('img[alt*="Logo"]');
+        if (!logoImg) return;
+        const src = String(logoImg.getAttribute('src') || '').trim();
+        if (src.startsWith('data:image/')) return;
+
+        const driveId = extractDriveId(src) || '1ymqcMJl3_hVagUuVBBKXJdAllOC6-Q3S';
+
+        // 1. Cek cache transparan v3 dari modul logo
+        const cacheKeys = [
+          'badak_cuti_logo_png_v3_transparent_' + driveId,
+          'badak_cuti_logo_png_v2_' + driveId,
+        ];
+        for (let i = 0; i < cacheKeys.length; i++) {
+          try {
+            const cached = localStorage.getItem(cacheKeys[i]);
+            if (cached && cached.startsWith('data:image/')) {
+              logoImg.src = cached;
+              return;
+            }
+          } catch (_) {}
+        }
+
+        // 2. Ambil langsung via Apps Script action=getLogo (100% bebas CORS)
+        if (typeof SCRIPT_URL !== 'undefined' && SCRIPT_URL) {
+          try {
+            const sep = SCRIPT_URL.includes('?') ? '&' : '?';
+            const res = await fetch(`${SCRIPT_URL}${sep}action=getLogo&id=${encodeURIComponent(driveId)}`, {
+              method: 'GET',
+              cache: 'force-cache',
+            });
+            if (res.ok) {
+              const json = await res.json();
+              if (json && json.status === 'ok' && json.dataUrl) {
+                logoImg.src = json.dataUrl;
+                return;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      function fitCloneToSingleA4Page(clone) {
+        const MAX_SAFE_PX = 1088;
+        if (clone.scrollHeight <= MAX_SAFE_PX) return;
+
+        clone.querySelectorAll('.sig-space').forEach(el => {
+          el.style.height = '30px';
+        });
+        clone.querySelectorAll('table').forEach(tbl => {
+          if (!tbl.classList.contains('kop-table')) {
+            tbl.style.marginBottom = '3px';
+          }
+        });
+
+        if (clone.scrollHeight <= MAX_SAFE_PX) return;
+
+        clone.style.padding = '4mm 9mm 4mm 9mm';
+        clone.style.fontSize = '8.1pt';
+        clone.style.lineHeight = '1.18';
+        clone.querySelectorAll('td, th').forEach(cell => {
+          if (!cell.closest('.kop-table') && !cell.closest('.no-border-table')) {
+            cell.style.padding = '1.8px 4.5px';
+          }
+        });
+        clone.querySelectorAll('.sig-space').forEach(el => {
+          el.style.height = '26px';
+        });
+      }
+
+      window.downloadPplUserPdfA4 = async function (recOrId) {
+        if (isExportingPplPdf) return;
+        const rec = (typeof recOrId === 'string')
+          ? ((typeof appState !== 'undefined' && Array.isArray(appState.cuti)) ? appState.cuti.find(c => c.id === recOrId) : null)
+          : (recOrId || (typeof appState !== 'undefined' ? appState.currentPreviewRecord : null));
+
+        if (!rec) {
+          toast('Data surat cuti tidak ditemukan.', 'warning');
+          return;
+        }
+        if (!canPplUserDownloadPdf(rec)) {
+          toast('Unduh PDF (A4) khusus pemohon PPL baru aktif setelah disetujui Pejabat Berwenang & diberi Nomor Surat oleh Atasan Langsung.', 'warning');
+          return;
+        }
+        if (typeof html2pdf === 'undefined') {
+          toast('Pustaka unduh PDF belum siap. Muat ulang halaman lalu coba kembali.', 'error');
+          return;
+        }
+
+        isExportingPplPdf = true;
+        toast('Menyiapkan file PDF ukuran A4 untuk diunduh...', 'info');
+
+        let host = null;
+        try {
+          await ensureTtdsLoadedForRecord(rec);
+
+          // Render ulang pratinjau jika surat ini sedang tampil agar TTD terbaru langsung terlihat
+          if (appState.activeTab === 'pdf' && appState.currentPreviewRecord && appState.currentPreviewRecord.id === rec.id) {
+            const containerEl = document.getElementById('pdf-preview-container');
+            if (containerEl && typeof window.buildOfficialBlankoHTML === 'function') {
+              containerEl.innerHTML = window.buildOfficialBlankoHTML(rec);
+            }
+          }
+
+          const blankoHtml = typeof window.buildOfficialBlankoHTML === 'function'
+            ? window.buildOfficialBlankoHTML(rec)
+            : '';
+          if (!blankoHtml) {
+            throw new Error('Gagal membangun tampilan dokumen cuti.');
+          }
+
+          host = document.createElement('div');
+          host.style.cssText = 'position:fixed; left:-12000px; top:0; width:210mm; background:#ffffff; z-index:-9999; pointer-events:none;';
+          host.innerHTML = blankoHtml;
+
+          const clone = host.querySelector('.official-blanko-sheet') || host.firstElementChild;
+          clone.id = 'official-blanko-ppl-pdf-export';
+          clone.style.width = '210mm';
+          clone.style.minHeight = 'auto';
+          clone.style.height = 'auto';
+          clone.style.margin = '0';
+          clone.style.padding = '5mm 10mm 5mm 10mm';
+          clone.style.boxShadow = 'none';
+          clone.style.backgroundColor = '#ffffff';
+
+          document.body.appendChild(host);
+
+          await ensureSafeLogoInClone(clone);
+          await waitAllImages(clone);
+          fitCloneToSingleA4Page(clone);
+
+          const safeName = (rec.nama || 'Pegawai_PPL').replace(/[^a-zA-Z0-9]/g, '_');
+          const tgl = (rec.tglMulai || (typeof window.getTodayISO === 'function' ? window.getTodayISO() : '')).replace(/[^0-9-]/g, '');
+          const filename = `Surat_Cuti_${safeName}_${tgl}.pdf`;
+
+          const opt = {
+            margin: [0, 0, 0, 0],
+            filename: filename,
+            image: { type: 'jpeg', quality: 0.98 },
+            html2canvas: {
+              scale: 2,
+              useCORS: true,
+              allowTaint: false,
+              scrollX: 0,
+              scrollY: 0,
+              x: 0,
+              y: 0,
+              windowWidth: clone.scrollWidth || 794,
+              windowHeight: clone.scrollHeight || 1120,
+              backgroundColor: '#ffffff',
+              logging: false,
+            },
+            jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait', compress: true },
+            pagebreak: { mode: ['avoid-all'] },
+          };
+
+          await html2pdf()
+            .set(opt)
+            .from(clone)
+            .toPdf()
+            .get('pdf')
+            .then(pdf => {
+              while (pdf.internal.getNumberOfPages() > 1) {
+                pdf.deletePage(pdf.internal.getNumberOfPages());
+              }
+            })
+            .save();
+
+          toast(`PDF "${filename}" (A4) berhasil diunduh.`, 'success');
+        } catch (err) {
+          console.error('PPL PDF download error:', err);
+          // KHUSUS PPL: JANGAN dialihkan ke dialog Cetak Browser (hanya unduh)
+          toast('Gagal mengunduh PDF otomatis. Periksa koneksi internet Anda lalu klik Unduh PDF (A4) kembali.', 'error');
+        } finally {
+          if (host) host.remove();
+          isExportingPplPdf = false;
+        }
+      };
+
+      /* -------------------------------------------------------------------
+         6. TOMBOL CEPAT DI TABEL PERSETUJUAN ATASAN & RIWAYAT CUTI PEMOHON
+         ------------------------------------------------------------------- */
+      function injectAtasanPplButtonsInPersetujuan() {
+        if (typeof appState === 'undefined' || appState.isAdmin || !Array.isArray(appState.cuti)) return;
+        const tbody = document.getElementById('appr-tbody');
+        if (!tbody) return;
+
+        tbody.querySelectorAll('tr').forEach(tr => {
+          if (tr.querySelector('td[colspan]')) return;
+          const pdfBtn = tr.querySelector('button[onclick^="openPdfTabById("]');
+          if (!pdfBtn) return;
+          const m = (pdfBtn.getAttribute('onclick') || '').match(/openPdfTabById\('([^']+)'\)/);
+          if (!m) return;
+          const rec = appState.cuti.find(c => c.id === m[1]);
+          if (!rec || !canAtasanNumberPpl(rec)) return;
+
+          // Tampilkan info No. Surat pada kolom Keputusan (Bag. VIII)
+          const bag8Cell = tr.children && tr.children[6];
+          if (bag8Cell && hasValidNoSurat(rec) && !bag8Cell.querySelector('.ppl-nosurat-tag')) {
+            const tag = document.createElement('div');
+            tag.className = 'ppl-nosurat-tag text-[10px] font-bold text-[#14532d] mt-1';
+            tag.textContent = 'No. ' + cleanNoSurat(rec.noSurat);
+            bag8Cell.appendChild(tag);
+          }
+
+          // Jika Bagian VIII sudah DISETUJUI & belum ada nomor, tampilkan tombol cepat "Beri No. Surat"
+          if (isPejabatApproved(rec) && !tr.querySelector('.btn-ppl-atasan-nosurat')) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = hasValidNoSurat(rec)
+              ? 'btn-ppl-atasan-nosurat px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 font-bold inline-flex items-center gap-1 cursor-pointer'
+              : 'btn-ppl-atasan-nosurat px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-extrabold inline-flex items-center gap-1 shadow-xs cursor-pointer';
+            btn.title = 'Isi atau ubah Nomor Surat Cuti PPL';
+            btn.innerHTML = `<i class="fa-solid fa-hashtag"></i><span>${hasValidNoSurat(rec) ? 'Ubah No.' : 'Beri No. Surat'}</span>`;
+            btn.onclick = () => window.openPplNoSuratModal(rec.id);
+            pdfBtn.parentNode.insertBefore(btn, pdfBtn);
+          }
+        });
+      }
+
+      function injectPplDownloadButtonsInTable(tbodyId) {
+        if (typeof appState === 'undefined' || appState.isAdmin || !Array.isArray(appState.cuti)) return;
+        const tbody = document.getElementById(tbodyId);
+        if (!tbody) return;
+
+        tbody.querySelectorAll('tr').forEach(tr => {
+          if (tr.querySelector('td[colspan]') || tr.querySelector('.btn-ppl-dl-row')) return;
+          const prevBtn = tr.querySelector('button[onclick*="openPdfTabById("]');
+          if (!prevBtn || !prevBtn.parentNode) return;
+          const m = (prevBtn.getAttribute('onclick') || '').match(/openPdfTabById\('([^']+)'\)/);
+          if (!m) return;
+          const rec = appState.cuti.find(c => c.id === m[1]);
+          if (!rec || !canPplUserDownloadPdf(rec)) return;
+
+          const dlBtn = document.createElement('button');
+          dlBtn.type = 'button';
+          dlBtn.className = 'btn-ppl-dl-row px-2.5 py-1.5 rounded-lg bg-[#14532d] hover:bg-[#166534] text-white font-extrabold inline-flex items-center gap-1 shadow-xs cursor-pointer';
+          dlBtn.title = 'Unduh Surat Cuti PDF (A4)';
+          dlBtn.innerHTML = '<i class="fa-solid fa-download"></i><span>Unduh PDF</span>';
+          dlBtn.onclick = () => window.downloadPplUserPdfA4(rec.id);
+          prevBtn.parentNode.appendChild(dlBtn);
+        });
+      }
+
+      /* -------------------------------------------------------------------
+         7. HOOK FUNGSI-FUNGSI INTI APLIKASI
+         ------------------------------------------------------------------- */
+      const origRenderPdf = window.renderPdfTab;
+      if (typeof origRenderPdf === 'function') {
+        window.renderPdfTab = function () {
+          const res = origRenderPdf.apply(this, arguments);
+          syncPdfTabPplRules();
+          return res;
+        };
+      }
+
+      const origOpenStatus = window.openStatusModal;
+      if (typeof origOpenStatus === 'function') {
+        window.openStatusModal = function (id) {
+          const res = origOpenStatus.apply(this, arguments);
+          const rec = (typeof appState !== 'undefined' && Array.isArray(appState.cuti))
+            ? appState.cuti.find(c => c.id === id)
+            : null;
+
+          // A. Untuk Atasan Langsung membuka surat PPL -> tampilkan kotak Penomoran PPL
+          const atasanWrap = ensureAtasanPplNoSuratInModal();
+          if (atasanWrap) {
+            if (canAtasanNumberPpl(rec)) {
+              atasanWrap.classList.remove('hidden');
+              const approvedBag8 = isPejabatApproved(rec);
+              const inp = document.getElementById('sm-ppl-no-surat');
+              const quickBtn = document.getElementById('sm-ppl-ns-quick-save');
+              const pill = document.getElementById('sm-ppl-ns-pill');
+              const hint = document.getElementById('sm-ppl-ns-hint');
+
+              if (inp) inp.value = cleanNoSurat(rec.noSurat);
+
+              if (approvedBag8) {
+                if (pill) {
+                  pill.textContent = 'Bag. VIII Disetujui • Aktif';
+                  pill.className = 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-[#14532d]';
+                }
+                if (inp) {
+                  inp.disabled = false;
+                  inp.classList.remove('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+                  inp.classList.add('bg-white');
+                }
+                if (quickBtn) {
+                  quickBtn.disabled = false;
+                  quickBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+                  quickBtn.classList.add('cursor-pointer');
+                }
+                if (hint) {
+                  hint.textContent = 'Isi Nomor Surat lalu klik "Simpan Nomor" (atau "Simpan Pertimbangan"). Tombol Unduh PDF A4 akan langsung aktif di akun pemohon PPL.';
+                  hint.className = 'text-[11px] text-emerald-800 font-medium leading-relaxed';
+                }
+              } else {
+                if (pill) {
+                  pill.textContent = 'Menunggu Bag. VIII';
+                  pill.className = 'text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800';
+                }
+                if (inp) {
+                  inp.disabled = true;
+                  inp.classList.add('bg-slate-100', 'text-slate-400', 'cursor-not-allowed');
+                  inp.classList.remove('bg-white');
+                }
+                if (quickBtn) {
+                  quickBtn.disabled = true;
+                  quickBtn.classList.add('opacity-50', 'cursor-not-allowed');
+                  quickBtn.classList.remove('cursor-pointer');
+                }
+                if (hint) {
+                  hint.textContent = 'Terkunci: Penomoran surat khusus pegawai PPL dapat diisi oleh Atasan Langsung setelah disetujui Pejabat yang Berwenang (Bagian VIII = DISETUJUI).';
+                  hint.className = 'text-[11px] text-amber-800 font-medium leading-relaxed';
+                }
+              }
+            } else {
+              atasanWrap.classList.add('hidden');
+            }
+          }
+
+          // B. Untuk Admin membuka surat PPL -> kunci nomor surat hingga Bag. VIII DISETUJUI
+          syncAdminModalNoSuratForPpl(rec);
+
+          return res;
+        };
+      }
+
+      // Pantau perubahan dropdown status Bag. VII & Bag. VIII di modal untuk Admin pada data PPL
+      document.addEventListener('change', function (e) {
+        if (!e.target) return;
+        if (e.target.id === 'sm-status-pejabat' || e.target.id === 'sm-status-atasan' || e.target.name === 'smStatusAtasanRadio') {
+          if (typeof appState !== 'undefined' && appState.isAdmin) {
+            const curId = document.getElementById('sm-id')?.value;
+            const rec = curId && Array.isArray(appState.cuti) ? appState.cuti.find(c => c.id === curId) : null;
+            if (rec && isPplRecord(rec)) {
+              setTimeout(() => syncAdminModalNoSuratForPpl(rec), 15);
+            }
+          }
         }
       });
-    } else {
-      // Fallback jika suatu saat dijalankan di luar Apps Script (mis. GitHub Pages)
-      try {
-        var urlNip = new URLSearchParams(window.location.search).get('nip') || '';
-        if (urlNip.replace(/\D/g, '').length >= 15) {
-          triggerAutoLogin(urlNip);
-        }
-      } catch (_) {}
-    }
 
-    // Tetap dukung tempel cepat (Ctrl+V) jika dibuka manual tanpa ?nip=
-    document.addEventListener('paste', function (e) {
-      var target = e.target;
-      if (!target || target.tagName !== 'INPUT') return;
-      var pasted = (e.clipboardData || window.clipboardData).getData('text') || '';
-      var clean = pasted.replace(/\D/g, '');
-      if (clean.length >= 15) {
-        setTimeout(function () { triggerAutoLogin(clean); }, 150);
+      const origSaveQuickStatus = window.saveQuickStatusToSpreadsheet;
+      if (typeof origSaveQuickStatus === 'function') {
+        window.saveQuickStatusToSpreadsheet = async function () {
+          const id = document.getElementById('sm-id')?.value || '';
+          const existing = (typeof appState !== 'undefined' && Array.isArray(appState.cuti))
+            ? appState.cuti.find(c => c.id === id)
+            : null;
+
+          if (existing && canAtasanNumberPpl(existing) && isPejabatApproved(existing)) {
+            const inp = document.getElementById('sm-ppl-no-surat');
+            if (inp) {
+              pendingAtasanPplNoSurat = {
+                id,
+                noSurat: cleanNoSurat(inp.value),
+              };
+            }
+          } else if (existing && appState && appState.isAdmin && isPplRecord(existing)) {
+            const st8 = String(document.getElementById('sm-status-pejabat')?.value || '').toUpperCase().trim();
+            const inp = document.getElementById('sm-no-surat');
+            if (inp) {
+              pendingAtasanPplNoSurat = {
+                id,
+                noSurat: st8 === 'DISETUJUI' ? cleanNoSurat(inp.value) : cleanNoSurat(existing.noSurat),
+              };
+            }
+          }
+
+          try {
+            return await origSaveQuickStatus.apply(this, arguments);
+          } finally {
+            pendingAtasanPplNoSurat = null;
+          }
+        };
       }
-    });
-  }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', startHelper);
-  } else {
-    startHelper();
-  }
-})();
-</script>
+      const origPost = window.postToSpreadsheetAndResync;
+      if (typeof origPost === 'function') {
+        window.postToSpreadsheetAndResync = function (action, payload, loadingMsg) {
+          if (action === 'saveCuti' && payload && pendingAtasanPplNoSurat && payload.id === pendingAtasanPplNoSurat.id) {
+            payload.noSurat = pendingAtasanPplNoSurat.noSurat;
+          }
+          return origPost.call(this, action, payload, loadingMsg);
+        };
+      }
+
+      const origRenderAppr = window.renderPersetujuanTab;
+      if (typeof origRenderAppr === 'function') {
+        window.renderPersetujuanTab = function () {
+          const res = origRenderAppr.apply(this, arguments);
+          injectAtasanPplButtonsInPersetujuan();
+          return res;
+        };
+      }
+
+      const origRenderDashCuti = window.renderDashboardCuti;
+      if (typeof origRenderDashCuti === 'function') {
+        window.renderDashboardCuti = function () {
+          const res = origRenderDashCuti.apply(this, arguments);
+          injectPplDownloadButtonsInTable('dash-cuti-tbody');
+          return res;
+        };
+      }
+
+      const origRenderUserModal = window.renderRiwayatCutiUserModal;
+      if (typeof origRenderUserModal === 'function') {
+        window.renderRiwayatCutiUserModal = function () {
+          const res = origRenderUserModal.apply(this, arguments);
+          injectPplDownloadButtonsInTable('rcum-tbody');
+          return res;
+        };
+      }
+
+      setTimeout(() => {
+        if (typeof appState !== 'undefined' && appState.authRole) {
+          if (appState.activeTab === 'pdf') syncPdfTabPplRules();
+          if (appState.activeTab === 'persetujuan') injectAtasanPplButtonsInPersetujuan();
+          if (appState.activeTab === 'dashboard') injectPplDownloadButtonsInTable('dash-cuti-tbody');
+        }
+      }, 180);
+    })();
+  </script>
+<!-- =====================================================================
+       PATCH WA SEMI-OTOMATIS (V3): KUNCI TAB PEMOHON & ATASAN LANGSUNG
+       - Pemohon -> hanya tab Atasan Langsung
+       - Atasan (sudah setuju Bag. VII, belum bernomor) -> hanya tab Admin
+       - Atasan (sudah diberi nomor surat) -> hanya tab Pemohon (+ auto popup)
+       ===================================================================== -->
+  <script>
+    (function () {
+      'use strict';
+
+      let currentAllowedRoles = ['atasan', 'admin', 'pemohon'];
+
+      function toast(msg, type) {
+        if (typeof window.showToast === 'function') window.showToast(msg, type);
+        else alert(msg);
+      }
+
+      function cleanNoSurat(raw) {
+        return String(raw || '').replace(/^no\.?\s*:?\s*/i, '').trim();
+      }
+
+      function hasValidNoSurat(rec) {
+        return Boolean(cleanNoSurat(rec && rec.noSurat));
+      }
+
+      function isAtasanApproved(rec) {
+        return String((rec && rec.statusAtasan) || '').toUpperCase().trim() === 'DISETUJUI';
+      }
+
+      function isRecordSupervisorOnly(rec) {
+        if (typeof appState === 'undefined' || appState.isAdmin || !appState.loggedInUser || !rec) return false;
+        const isOwn = Boolean(
+          typeof window.isOwnedByLoggedInUser === 'function' && window.isOwnedByLoggedInUser(rec)
+        );
+        const isSup = Boolean(
+          typeof window.isRecordForSupervisor === 'function' &&
+          window.isRecordForSupervisor(rec, appState.loggedInUser)
+        );
+        return isSup && !isOwn;
+      }
+
+      /**
+       * Menentukan tab WA yang diizinkan berdasarkan peran & tahap cuti:
+       * - Admin                                         -> ['atasan', 'admin', 'pemohon']
+       * - Pemohon / Pegawai (cuti sendiri)              -> ['atasan']
+       * - Atasan Langsung + sudah diberi penomoran      -> ['pemohon']
+       * - Atasan Langsung + sudah DISETUJUI (no kosong) -> ['admin']
+       * - Atasan Langsung + belum disetujui             -> [] (diblokir dengan notif)
+       */
+      function getAllowedWaRolesForRecord(rec) {
+        if (typeof appState === 'undefined' || appState.isAdmin) {
+          return ['atasan', 'admin', 'pemohon'];
+        }
+
+        if (isRecordSupervisorOnly(rec)) {
+          if (hasValidNoSurat(rec)) {
+            return ['pemohon'];
+          }
+          if (isAtasanApproved(rec)) {
+            return ['admin'];
+          }
+          return [];
+        }
+
+        // Pemohon / Pegawai -> HANYA Atasan Langsung
+        return ['atasan'];
+      }
+
+      function applyWaTabVisibility(allowedRoles) {
+        currentAllowedRoles = Array.isArray(allowedRoles) && allowedRoles.length ? allowedRoles : ['atasan'];
+
+        const map = {
+          atasan: document.getElementById('wsm-tab-atasan'),
+          admin: document.getElementById('wsm-tab-admin'),
+          pemohon: document.getElementById('wsm-tab-pemohon'),
+        };
+
+        Object.keys(map).forEach(roleKey => {
+          const btn = map[roleKey];
+          if (!btn) return;
+          const allowed = currentAllowedRoles.includes(roleKey);
+          btn.disabled = !allowed;
+          btn.classList.toggle('hidden', !allowed);
+          if (!allowed) {
+            btn.setAttribute('aria-hidden', 'true');
+            btn.tabIndex = -1;
+          } else {
+            btn.removeAttribute('aria-hidden');
+            btn.tabIndex = 0;
+          }
+        });
+
+        // Sesuaikan jumlah kolom grid agar tab yang tampil rapi memenuhi baris
+        const gridEl = map.atasan ? map.atasan.parentElement : null;
+        if (gridEl) {
+          gridEl.classList.remove('grid-cols-1', 'grid-cols-2', 'grid-cols-3');
+          if (currentAllowedRoles.length === 1) gridEl.classList.add('grid-cols-1');
+          else if (currentAllowedRoles.length === 2) gridEl.classList.add('grid-cols-2');
+          else gridEl.classList.add('grid-cols-3');
+        }
+      }
+
+      /* -------------------------------------------------------------------
+         1. HOOK openWaSemiModal & switchWaSemiRole
+         ------------------------------------------------------------------- */
+      const origOpenWaSemi = window.openWaSemiModal;
+      if (typeof origOpenWaSemi === 'function') {
+        window.openWaSemiModal = function (rec, preferredRole) {
+          const allowed = getAllowedWaRolesForRecord(rec);
+
+          // Jika Atasan Langsung mengklik WA sebelum menyetujui cuti & belum ada nomor surat
+          if (allowed.length === 0) {
+            toast(
+              'Notifikasi WA baru aktif setelah Anda menyetujui cuti (kirim ke Admin) atau setelah memberikan Nomor Surat (kirim ke Pemohon).',
+              'info'
+            );
+            return;
+          }
+
+          let role = preferredRole;
+          if (!role || !allowed.includes(role)) {
+            if (allowed.length === 1) {
+              role = allowed[0];
+            } else if (allowed.includes('pemohon') && (hasValidNoSurat(rec) || String((rec && rec.statusPejabat) || '').toUpperCase().trim() === 'DISETUJUI')) {
+              role = 'pemohon';
+            } else if (allowed.includes('admin') && isAtasanApproved(rec)) {
+              role = 'admin';
+            } else {
+              role = allowed[0];
+            }
+          }
+
+          const res = origOpenWaSemi.call(this, rec, role);
+          applyWaTabVisibility(allowed);
+          return res;
+        };
+      }
+
+      const origSwitchWaRole = window.switchWaSemiRole;
+      if (typeof origSwitchWaRole === 'function') {
+        window.switchWaSemiRole = function (role) {
+          if (!currentAllowedRoles.includes(role)) return;
+          const res = origSwitchWaRole.call(this, role);
+          applyWaTabVisibility(currentAllowedRoles);
+          return res;
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         2. AUTO-POPUP WA KE PEMOHON SAAT ATASAN SELESAI MEMBERI NOMOR SURAT
+         ------------------------------------------------------------------- */
+      const origPost = window.postToSpreadsheetAndResync;
+      if (typeof origPost === 'function') {
+        window.postToSpreadsheetAndResync = async function (action, payload, loadingMsg) {
+          let beforeNoSurat = '';
+          let beforeSt8 = '';
+
+          if (action === 'saveCuti' && payload && payload.id && typeof appState !== 'undefined' && Array.isArray(appState.cuti)) {
+            const existing = appState.cuti.find(c => c.id === payload.id);
+            if (existing) {
+              beforeNoSurat = cleanNoSurat(existing.noSurat);
+              beforeSt8 = String(existing.statusPejabat || '').toUpperCase().trim();
+            }
+          }
+
+          const ok = await origPost.apply(this, arguments);
+
+          if (ok && action === 'saveCuti' && payload && payload.id && typeof appState !== 'undefined' && !appState.isAdmin) {
+            const savedRec = (Array.isArray(appState.cuti) ? appState.cuti.find(c => c.id === payload.id) : null) || payload;
+            const newNoSurat = cleanNoSurat(savedRec.noSurat || payload.noSurat);
+            const newSt8 = String(savedRec.statusPejabat || payload.statusPejabat || '').toUpperCase().trim();
+            const st8JustApproved = (newSt8 === 'DISETUJUI' && beforeSt8 !== 'DISETUJUI');
+
+            // Jika Atasan Langsung baru mengisi/memperbarui Nomor Surat -> otomatis buka popup WA ke Pemohon
+            if (isRecordSupervisorOnly(savedRec) && newNoSurat && newNoSurat !== beforeNoSurat && !st8JustApproved) {
+              setTimeout(() => {
+                if (typeof window.openWaSemiModal === 'function') {
+                  window.openWaSemiModal(savedRec, 'pemohon');
+                }
+              }, 300);
+            }
+          }
+
+          return ok;
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         3. PERJELAS TOOLTIP & STATUS TOMBOL IKON WA DI TABEL PERSETUJUAN ATASAN
+         ------------------------------------------------------------------- */
+      function syncAtasanWaButtonsInPersetujuan() {
+        if (typeof appState === 'undefined' || appState.isAdmin || !Array.isArray(appState.cuti)) return;
+        const tbody = document.getElementById('appr-tbody');
+        if (!tbody) return;
+
+        tbody.querySelectorAll('tr').forEach(tr => {
+          const waBtn = tr.querySelector('.btn-wa-semi');
+          const pdfBtn = tr.querySelector('button[onclick^="openPdfTabById("]');
+          if (!waBtn || !pdfBtn) return;
+
+          const m = (pdfBtn.getAttribute('onclick') || '').match(/openPdfTabById\('([^']+)'\)/);
+          if (!m) return;
+          const rec = appState.cuti.find(c => c.id === m[1]);
+          if (!rec || !isRecordSupervisorOnly(rec)) return;
+
+          if (hasValidNoSurat(rec)) {
+            waBtn.title = 'Kirim Info & Nomor Surat ke Pemohon via WhatsApp';
+            waBtn.classList.remove('opacity-40');
+          } else if (isAtasanApproved(rec)) {
+            waBtn.title = 'Kirim Info Persetujuan ke Admin via WhatsApp';
+            waBtn.classList.remove('opacity-40');
+          } else {
+            waBtn.title = 'Setujui cuti (Bag. VII) terlebih dahulu untuk mengirim WA ke Admin';
+            waBtn.classList.add('opacity-40');
+          }
+        });
+      }
+
+      const origRenderAppr = window.renderPersetujuanTab;
+      if (typeof origRenderAppr === 'function') {
+        window.renderPersetujuanTab = function () {
+          const res = origRenderAppr.apply(this, arguments);
+          setTimeout(syncAtasanWaButtonsInPersetujuan, 15);
+          return res;
+        };
+      }
+
+      setTimeout(syncAtasanWaButtonsInPersetujuan, 220);
+    })();
+  </script>
+<!-- =====================================================================
+       MODUL ANTI-STUCK, LOGIN INSTAN NON-BLOCKING & AUTO-LOAD TTD SATUAN
+       ===================================================================== -->
+  <script>
+    (function () {
+      'use strict';
+
+      const GET_TIMEOUT_MS = 22000;      // Maksimal tunggu 22 detik (cegah fetch macet selamanya)
+      const OVERLAY_FAILSAFE_MS = 7000;  // Jika loading > 7 detik, munculkan tombol darurat
+      const localTtdCache = {};
+      const localTtdInFlight = {};
+      let activeStartupSync = null;
+      let forceFreshNextGet = false;
+      let overlayWatchTimer = null;
+
+      /* -------------------------------------------------------------------
+         1. TAMBAHKAN TIMEOUT PADA FETCH GET KE GOOGLE APPS SCRIPT (ANTI-HANG)
+         ------------------------------------------------------------------- */
+      const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+      if (nativeFetch && typeof SCRIPT_URL === 'string' && SCRIPT_URL) {
+        window.fetch = function (input, init) {
+          const urlStr = typeof input === 'string' ? input : ((input && input.url) || '');
+          const method = String((init && init.method) || 'GET').toUpperCase();
+          const isGasGet = method === 'GET' && urlStr.indexOf(SCRIPT_URL) === 0;
+
+          if (!isGasGet) {
+            return nativeFetch(input, init);
+          }
+
+          let finalUrl = urlStr;
+          if (forceFreshNextGet && finalUrl.indexOf('action=getAll') !== -1 && finalUrl.indexOf('fresh=1') === -1) {
+            finalUrl += (finalUrl.indexOf('?') !== -1 ? '&' : '?') + 'fresh=1';
+          }
+
+          const hasAbort = typeof AbortController !== 'undefined';
+          const controller = hasAbort ? new AbortController() : null;
+          const opts = Object.assign({}, init || {});
+          if (controller && !opts.signal) {
+            opts.signal = controller.signal;
+          }
+
+          let timerId = null;
+          if (controller) {
+            timerId = setTimeout(() => {
+              try { controller.abort(); } catch (_) {}
+            }, GET_TIMEOUT_MS);
+          }
+
+          return nativeFetch(finalUrl, opts)
+            .catch(err => {
+              if (err && err.name === 'AbortError') {
+                throw new Error('Koneksi ke Google Spreadsheet melebihi batas waktu (22 detik). Periksa jaringan lalu coba lagi.');
+              }
+              throw err;
+            })
+            .finally(() => {
+              if (timerId) clearTimeout(timerId);
+            });
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         2. TOMBOL DARURAT ANTI-STUCK PADA OVERLAY LOADING (> 7 DETIK)
+         ------------------------------------------------------------------- */
+      function removeOverlayFailsafeBar() {
+        const bar = document.getElementById('sync-overlay-failsafe');
+        if (bar) bar.remove();
+      }
+
+      function showOverlayFailsafeBar() {
+        const overlay = document.getElementById('sync-loading-overlay');
+        if (!overlay || overlay.classList.contains('hidden')) return;
+        const card = overlay.firstElementChild;
+        if (!card || document.getElementById('sync-overlay-failsafe')) return;
+
+        const bar = document.createElement('div');
+        bar.id = 'sync-overlay-failsafe';
+        bar.className = 'pt-3 border-t border-slate-100 space-y-2';
+        bar.innerHTML = `
+          <p class="text-[11px] font-semibold text-amber-700">
+            Sinkronisasi membutuhkan waktu lebih lama dari biasanya...
+          </p>
+          <div class="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onclick="window.forceOpenLoginFromOverlay()"
+              class="px-3.5 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold cursor-pointer"
+            >
+              Buka Halaman Login
+            </button>
+            <button
+              type="button"
+              onclick="window.location.reload()"
+              class="px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+            >
+              Muat Ulang
+            </button>
+          </div>
+        `;
+        card.appendChild(bar);
+      }
+
+      window.forceOpenLoginFromOverlay = function () {
+        if (typeof window.setLoadingOverlay === 'function') window.setLoadingOverlay(false);
+        const errPanel = document.getElementById('connection-error-panel');
+        const appShell = document.getElementById('app-shell');
+        const loginScr = document.getElementById('login-screen');
+        if (errPanel) errPanel.classList.add('hidden');
+        if (appShell) appShell.classList.add('hidden');
+        if (loginScr) loginScr.classList.remove('hidden');
+        if (typeof window.updateLoginSyncBadge === 'function') window.updateLoginSyncBadge();
+      };
+
+      const origSetLoading = window.setLoadingOverlay;
+      if (typeof origSetLoading === 'function') {
+        window.setLoadingOverlay = function (show, message) {
+          if (overlayWatchTimer) {
+            clearTimeout(overlayWatchTimer);
+            overlayWatchTimer = null;
+          }
+          removeOverlayFailsafeBar();
+
+          const res = origSetLoading.apply(this, arguments);
+          if (show) {
+            overlayWatchTimer = setTimeout(showOverlayFailsafeBar, OVERLAY_FAILSAFE_MS);
+          }
+          return res;
+        };
+      }
+
+      overlayWatchTimer = setTimeout(showOverlayFailsafeBar, OVERLAY_FAILSAFE_MS);
+
+      /* -------------------------------------------------------------------
+         3. LINDUNGI INPUT LOGIN SAAT BACKGROUND SYNC SELESAI
+         ------------------------------------------------------------------- */
+      const origShowLogin = window.showLoginScreen;
+      if (typeof origShowLogin === 'function') {
+        window.showLoginScreen = function (defaultMode) {
+          const loginScr = document.getElementById('login-screen');
+          const alreadyVisible = Boolean(loginScr && !loginScr.classList.contains('hidden'));
+          if (alreadyVisible) {
+            if (typeof window.updateLoginSyncBadge === 'function') window.updateLoginSyncBadge();
+            return;
+          }
+          return origShowLogin.apply(this, arguments);
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         4. AUTO-LOAD TTD SATUAN (AMAN WALAU MODUL LAZY LOAD LAMA BELUM ADA)
+         ------------------------------------------------------------------- */
+      async function fetchTtdForRecordIfNeeded(cutiId) {
+        const id = String(cutiId || '').trim();
+        if (!id || typeof appState === 'undefined' || !Array.isArray(appState.cuti)) return null;
+        const rec = appState.cuti.find(c => c.id === id);
+        if (!rec) return null;
+
+        if (localTtdCache[id]) {
+          const c = localTtdCache[id];
+          if (c.ttdPemohon) {
+            rec.ttdPemohon = c.ttdPemohon;
+            if (appState.savedSignatures) appState.savedSignatures[id] = c.ttdPemohon;
+          }
+          if (c.ttdAtasan) rec.ttdAtasan = c.ttdAtasan;
+          if (c.ttdPejabat) rec.ttdPejabat = c.ttdPejabat;
+          return c;
+        }
+
+        if (localTtdInFlight[id]) return localTtdInFlight[id];
+
+        localTtdInFlight[id] = (async () => {
+          try {
+            const sep = SCRIPT_URL.includes('?') ? '&' : '?';
+            const res = await fetch(`${SCRIPT_URL}${sep}action=getCutiTtd&id=${encodeURIComponent(id)}&_ts=${Date.now()}`, {
+              method: 'GET',
+              cache: 'no-store',
+            });
+            if (!res.ok) return null;
+            const json = await res.json();
+            if (!json || json.status !== 'ok') return null;
+
+            const ttdObj = {
+              ttdPemohon: String(json.ttdPemohon || '').trim(),
+              ttdAtasan: String(json.ttdAtasan || '').trim(),
+              ttdPejabat: String(json.ttdPejabat || '').trim(),
+            };
+            localTtdCache[id] = ttdObj;
+
+            rec.ttdPemohon = ttdObj.ttdPemohon;
+            rec.ttdAtasan = ttdObj.ttdAtasan;
+            rec.ttdPejabat = ttdObj.ttdPejabat;
+            if (ttdObj.ttdPemohon && appState.savedSignatures) {
+              appState.savedSignatures[id] = ttdObj.ttdPemohon;
+            }
+            if (appState.currentPreviewRecord && appState.currentPreviewRecord.id === id) {
+              appState.currentPreviewRecord.ttdPemohon = ttdObj.ttdPemohon;
+              appState.currentPreviewRecord.ttdAtasan = ttdObj.ttdAtasan;
+              appState.currentPreviewRecord.ttdPejabat = ttdObj.ttdPejabat;
+            }
+            return ttdObj;
+          } catch (_) {
+            return null;
+          } finally {
+            delete localTtdInFlight[id];
+          }
+        })();
+
+        return localTtdInFlight[id];
+      }
+
+      const origRenderPdf = window.renderPdfTab;
+      if (typeof origRenderPdf === 'function') {
+        window.renderPdfTab = function () {
+          const res = origRenderPdf.apply(this, arguments);
+          const rec = (typeof appState !== 'undefined') ? appState.currentPreviewRecord : null;
+          if (rec && rec.id && !localTtdCache[rec.id] && Array.isArray(appState.cuti) && appState.cuti.some(c => c.id === rec.id)) {
+            fetchTtdForRecordIfNeeded(rec.id).then(loaded => {
+              if (loaded && appState.activeTab === 'pdf' && appState.currentPreviewRecord && appState.currentPreviewRecord.id === rec.id) {
+                origRenderPdf.call(this);
+              }
+            });
+          }
+          return res;
+        };
+      }
+
+      const origOpenStatus = window.openStatusModal;
+      if (typeof origOpenStatus === 'function') {
+        window.openStatusModal = function (id) {
+          const res = origOpenStatus.apply(this, arguments);
+          if (id && !localTtdCache[id]) {
+            fetchTtdForRecordIfNeeded(id).then(loaded => {
+              if (!loaded) return;
+              const modal = document.getElementById('status-modal');
+              const curId = document.getElementById('sm-id')?.value;
+              if (modal && !modal.classList.contains('hidden') && curId === id) {
+                origOpenStatus.call(this, id);
+              }
+            });
+          }
+          return res;
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         5. TAMPILKAN HALAMAN LOGIN INSTAN (NON-BLOCKING) + AUTO-RETRY 1x
+         ------------------------------------------------------------------- */
+      function setLoginBadgeSyncing() {
+        const dot = document.getElementById('login-sync-dot');
+        const info = document.getElementById('login-sync-info');
+        if (dot) dot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0';
+        if (info) info.textContent = 'Menyinkronkan data pegawai dari Google Spreadsheet...';
+      }
+
+      const origSync = window.syncFromSpreadsheet;
+      if (typeof origSync === 'function') {
+        window.syncFromSpreadsheet = function (showFeedback = false, showOverlay = false) {
+          const shouldForceFresh = Boolean(showFeedback);
+
+          const runWithRetry = async (allowOverlay) => {
+            forceFreshNextGet = shouldForceFresh;
+            try {
+              let ok = await origSync.call(this, showFeedback, allowOverlay);
+              if (!ok && !showFeedback) {
+                await new Promise(r => setTimeout(r, 1200));
+                ok = await origSync.call(this, false, false);
+              }
+              return ok;
+            } finally {
+              forceFreshNextGet = false;
+            }
+          };
+
+          if (showOverlay && !showFeedback && typeof appState !== 'undefined' && !appState.authRole) {
+            let hasSavedSession = false;
+            try {
+              const key = typeof SESSION_STORAGE_KEY !== 'undefined' ? SESSION_STORAGE_KEY : 'badak_cuti_auth_session_v3';
+              hasSavedSession = Boolean(sessionStorage.getItem(key));
+            } catch (_) {}
+
+            if (!hasSavedSession) {
+              if (typeof window.setLoadingOverlay === 'function') window.setLoadingOverlay(false);
+              if (typeof origShowLogin === 'function') origShowLogin('user');
+              setLoginBadgeSyncing();
+
+              const bg = runWithRetry(false);
+              activeStartupSync = bg;
+              bg.finally(() => {
+                if (activeStartupSync === bg) activeStartupSync = null;
+              });
+              return bg;
+            }
+          }
+
+          const p = runWithRetry(showOverlay);
+          activeStartupSync = p;
+          p.finally(() => {
+            if (activeStartupSync === p) activeStartupSync = null;
+          });
+          return p;
+        };
+      }
+
+      const origPost = window.postToSpreadsheetAndResync;
+      if (typeof origPost === 'function') {
+        window.postToSpreadsheetAndResync = async function (action, payload) {
+          if (action === 'saveCuti' && payload && payload.id) {
+            delete localTtdCache[payload.id];
+          }
+          forceFreshNextGet = true;
+          try {
+            return await origPost.apply(this, arguments);
+          } finally {
+            forceFreshNextGet = false;
+          }
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         6. SMART WAIT JIKA PENGGUNA KLIK "MASUK" SEBELUM BACKGROUND SYNC SELESAI
+         ------------------------------------------------------------------- */
+      function wrapLoginSubmit(fnName, formId, errBoxId, errTextId) {
+        const origFn = window[fnName];
+        if (typeof origFn !== 'function') return;
+
+        window[fnName] = async function (e) {
+          if (e && typeof e.preventDefault === 'function') e.preventDefault();
+
+          const needData = (typeof appState === 'undefined') || !appState.isConnected || !Array.isArray(appState.pegawai) || appState.pegawai.length === 0;
+          if (!needData) {
+            return origFn.call(this, e);
+          }
+
+          const form = document.getElementById(formId);
+          const btn = form ? form.querySelector('button[type="submit"]') : null;
+          const prevHtml = btn ? btn.innerHTML : '';
+          if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>Menyinkronkan...</span>';
+          }
+
+          try {
+            if (activeStartupSync) {
+              await activeStartupSync;
+            } else if (typeof window.syncFromSpreadsheet === 'function') {
+              await window.syncFromSpreadsheet(false, false);
+            }
+
+            if (typeof appState !== 'undefined' && appState.isConnected) {
+              return origFn.call(this, e);
+            }
+
+            const errBox = document.getElementById(errBoxId);
+            const errTxt = document.getElementById(errTextId);
+            if (errTxt) errTxt.textContent = 'Belum berhasil tersambung ke Google Spreadsheet. Klik "Sinkronkan Ulang Spreadsheet" di bawah lalu coba lagi.';
+            if (errBox) errBox.classList.remove('hidden');
+          } finally {
+            if (btn) {
+              btn.disabled = false;
+              btn.innerHTML = prevHtml;
+            }
+          }
+        };
+      }
+
+      wrapLoginSubmit('submitUserNipLogin', 'login-form-user', 'login-user-error', 'login-user-error-text');
+      wrapLoginSubmit('submitAdminPasswordLogin', 'login-form-admin', 'login-admin-error', 'login-admin-error-text');
+    })();
+  </script>
+
+
 </body>
 </html>
