@@ -17707,7 +17707,861 @@
       wrapLoginSubmit('submitAdminPasswordLogin', 'login-form-admin', 'login-admin-error', 'login-admin-error-text');
     })();
   </script>
+<!-- =====================================================================
+       MODUL PENGATURAN HAK AKSES / ROLE USER (PER NIP) — AUTO INJECT
+       ===================================================================== -->
+  <script>
+    (function () {
+      'use strict';
 
+      // Default bawaan (otomatis aktif sebelum Admin menyimpan perubahan pertama kali)
+      const DEFAULT_USER_ROLES = [
+        {
+          nip: '197509142003122001',
+          label: 'Akses Riwayat Cuti (Pegawai & PPL)',
+          scope: 'ALL',              // 'ALL' | 'Data_Pegawai' | 'Data_PPL'
+          viewAllRiwayat: true,      // Akses Tabel Riwayat Data Cuti + Pratinjau
+          viewAllMonitoring: false,  // Akses Tabel Monitoring Pegawai & Sisa Cuti (Read-Only)
+          viewLaporan: false,        // Akses Tab Laporan Cuti & Export CSV
+        },
+      ];
+
+      let roleDraftList = null;
+      let isRoleDashCutiActive = false;
+      let isRoleDashPegawaiActive = false;
+
+      function esc(str) {
+        if (typeof window.escapeHtml === 'function') return window.escapeHtml(str);
+        return String(str || '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
+      }
+
+      function toast(msg, type) {
+        if (typeof window.showToast === 'function') window.showToast(msg, type);
+        else alert(msg);
+      }
+
+      function normNip(val) {
+        if (typeof window.normalizeNip === 'function') return window.normalizeNip(val);
+        return String(val || '').replace(/[^0-9a-zA-Z]/g, '').toLowerCase().trim();
+      }
+
+      function sanitizeScope(val) {
+        const s = String(val || 'ALL').trim();
+        if (s === 'Data_Pegawai' || s === 'Data_PPL') return s;
+        return 'ALL';
+      }
+
+      function sanitizeRoleArray(arr) {
+        if (!Array.isArray(arr)) return [];
+        const byNip = {};
+        arr.forEach(item => {
+          if (!item || typeof item !== 'object') return;
+          const rawNip = String(item.nip || '').replace(/^'+/, '').trim();
+          const key = normNip(rawNip);
+          if (!key) return;
+          byNip[key] = {
+            nip: rawNip,
+            label: String(item.label || 'Role Khusus').trim() || 'Role Khusus',
+            scope: sanitizeScope(item.scope),
+            viewAllRiwayat: Boolean(item.viewAllRiwayat),
+            viewAllMonitoring: Boolean(item.viewAllMonitoring),
+            viewLaporan: Boolean(item.viewLaporan),
+          };
+        });
+        return Object.values(byNip);
+      }
+
+      function parseRolesFromSettings(settingsObj) {
+        if (
+          settingsObj &&
+          settingsObj.userRolesJson !== undefined &&
+          settingsObj.userRolesJson !== null &&
+          String(settingsObj.userRolesJson).trim() !== ''
+        ) {
+          try {
+            const parsed = typeof settingsObj.userRolesJson === 'string'
+              ? JSON.parse(settingsObj.userRolesJson)
+              : settingsObj.userRolesJson;
+            if (Array.isArray(parsed)) return sanitizeRoleArray(parsed);
+          } catch (_) {}
+        }
+        return DEFAULT_USER_ROLES.map(r => ({ ...r }));
+      }
+
+      function getActiveUserRoles() {
+        if (typeof appState !== 'undefined' && appState.settings && Array.isArray(appState.settings.userRolesList)) {
+          return appState.settings.userRolesList;
+        }
+        return DEFAULT_USER_ROLES.map(r => ({ ...r }));
+      }
+
+      function getActiveUserRoleRule() {
+        if (typeof appState === 'undefined' || appState.isAdmin || !appState.loggedInUser) return null;
+        const uNip = normNip(appState.loggedInUser.nip || appState.loggedInUser.colB);
+        if (!uNip) return null;
+        return getActiveUserRoles().find(r => normNip(r.nip) === uNip) || null;
+      }
+
+      function resolveCutiSumber(cutiRec) {
+        if (!cutiRec) return 'Data_Pegawai';
+        if (cutiRec.sumberSheet) {
+          return /ppl/i.test(String(cutiRec.sumberSheet)) ? 'Data_PPL' : 'Data_Pegawai';
+        }
+        if (typeof appState !== 'undefined' && Array.isArray(appState.pegawai)) {
+          const cNip = normNip(cutiRec.nip);
+          const emp = appState.pegawai.find(p =>
+            (p.id && cutiRec.pegawaiId && p.id === cutiRec.pegawaiId) ||
+            (cNip && normNip(p.nip || p.colB) === cNip)
+          );
+          if (emp) {
+            return /ppl/i.test(String(emp.sumberSheet || '')) ? 'Data_PPL' : 'Data_Pegawai';
+          }
+        }
+        if (/^PPL-/i.test(String(cutiRec.pegawaiId || ''))) return 'Data_PPL';
+        return 'Data_Pegawai';
+      }
+
+      function resolvePegawaiSumber(peg) {
+        if (!peg) return 'Data_Pegawai';
+        return /ppl/i.test(String(peg.sumberSheet || '')) ? 'Data_PPL' : 'Data_Pegawai';
+      }
+
+      function matchesScope(sumberSheet, scope) {
+        const sc = sanitizeScope(scope);
+        if (sc === 'ALL') return true;
+        return sumberSheet === sc;
+      }
+
+      function scopeLabelText(scope) {
+        const sc = sanitizeScope(scope);
+        if (sc === 'Data_Pegawai') return 'Pegawai';
+        if (sc === 'Data_PPL') return 'PPL';
+        return 'Pegawai & PPL';
+      }
+
+      /* -------------------------------------------------------------------
+         1. AKSES TABEL RIWAYAT DATA CUTI (PEGAWAI & PPL) + PRATINJAU
+         ------------------------------------------------------------------- */
+      function ensureRoleDashCutiDropdown() {
+        const statusSel = document.getElementById('dash-cuti-status');
+        if (!statusSel || !statusSel.parentNode) return null;
+        statusSel.parentNode.classList.add('sm:flex-wrap', 'sm:items-center');
+
+        let sel = document.getElementById('dash-cuti-sumber-role');
+        if (!sel) {
+          sel = document.createElement('select');
+          sel.id = 'dash-cuti-sumber-role';
+          sel.title = 'Filter Sumber Data (Pegawai atau PPL)';
+          sel.className = 'hidden px-3 py-2 text-xs rounded-xl border border-emerald-300 bg-emerald-50/40 font-semibold text-[#14532d] focus:outline-none focus:ring-2 focus:ring-[#166534] cursor-pointer';
+          sel.innerHTML = `
+            <option value="">Semua Sumber (Pegawai &amp; PPL)</option>
+            <option value="Data_Pegawai">Pegawai</option>
+            <option value="Data_PPL">PPL</option>
+          `;
+          statusSel.insertAdjacentElement('afterend', sel);
+          sel.addEventListener('change', function () {
+            // Picu event change pada #dash-cuti-status agar paginasi reset ke Halaman 1
+            statusSel.dispatchEvent(new Event('change', { bubbles: true }));
+          });
+        }
+        return sel;
+      }
+
+      function syncRoleDashCutiHeaderUi(rule) {
+        const searchInp = document.getElementById('dash-cuti-search');
+        const oldBadge = document.getElementById('dash-cuti-role-badge');
+        if (oldBadge) oldBadge.remove();
+
+        if (rule && rule.viewAllRiwayat) {
+          if (searchInp) searchInp.placeholder = 'Cari nama, NIP, alasan / jenis cuti...';
+        } else {
+          if (searchInp) searchInp.placeholder = 'Cari alasan / jenis cuti...';
+        }
+      }
+
+
+      function injectSumberBadgesToDashCuti() {
+        const tbody = document.getElementById('dash-cuti-tbody');
+        if (!tbody || typeof appState === 'undefined' || !Array.isArray(appState.cuti)) return;
+        const cutiById = {};
+        appState.cuti.forEach(c => { if (c && c.id) cutiById[c.id] = c; });
+
+        tbody.querySelectorAll('tr').forEach(tr => {
+          if (tr.querySelector('td[colspan]')) return;
+          const pdfBtn = tr.querySelector('button[onclick^="openPdfTabById("]');
+          if (!pdfBtn) return;
+          const m = (pdfBtn.getAttribute('onclick') || '').match(/openPdfTabById\('([^']+)'\)/);
+          if (!m) return;
+
+          const rec = cutiById[m[1]];
+          if (!rec) return;
+
+          const nameCell = tr.children && tr.children[1];
+          const nameDiv = nameCell ? nameCell.querySelector('.font-bold') : null;
+          if (!nameDiv || nameDiv.querySelector('.sumber-sheet-badge')) return;
+
+          const isPpl = resolveCutiSumber(rec) === 'Data_PPL';
+          const badge = document.createElement('span');
+          badge.className = isPpl
+            ? 'sumber-sheet-badge ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-extrabold bg-sky-100 text-sky-800 border border-sky-200'
+            : 'sumber-sheet-badge ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200';
+          badge.textContent = isPpl ? 'PPL' : 'Pegawai';
+          nameDiv.appendChild(badge);
+        });
+      }
+
+      const origGetVisibleCuti = window.getVisibleCuti;
+      if (typeof origGetVisibleCuti === 'function') {
+        window.getVisibleCuti = function () {
+          const rule = getActiveUserRoleRule();
+          if (isRoleDashCutiActive && rule && rule.viewAllRiwayat && typeof appState !== 'undefined' && Array.isArray(appState.cuti)) {
+            const selRole = document.getElementById('dash-cuti-sumber-role');
+            const picked = (rule.scope === 'ALL' && selRole) ? selRole.value : '';
+            return appState.cuti.filter(c => {
+              const sumber = resolveCutiSumber(c);
+              if (!matchesScope(sumber, rule.scope)) return false;
+              if (picked && sumber !== picked) return false;
+              return true;
+            });
+          }
+          return origGetVisibleCuti.apply(this, arguments);
+        };
+      }
+
+      const origRenderDashCuti = window.renderDashboardCuti;
+      if (typeof origRenderDashCuti === 'function') {
+        window.renderDashboardCuti = function () {
+          const rule = getActiveUserRoleRule();
+          const hasRiwayatAccess = Boolean(rule && rule.viewAllRiwayat);
+          const selRole = ensureRoleDashCutiDropdown();
+
+          if (selRole) {
+            const showSel = Boolean(hasRiwayatAccess && rule.scope === 'ALL');
+            selRole.classList.toggle('hidden', !showSel);
+            if (!showSel) selRole.value = '';
+          }
+
+          syncRoleDashCutiHeaderUi(rule);
+
+          isRoleDashCutiActive = hasRiwayatAccess;
+          try {
+            const res = origRenderDashCuti.apply(this, arguments);
+            if (hasRiwayatAccess) {
+              injectSumberBadgesToDashCuti();
+            }
+            return res;
+          } finally {
+            isRoleDashCutiActive = false;
+          }
+        };
+      }
+
+      // Berikan izin Pratinjau untuk seluruh cuti sesuai cakupan role
+      const origCanAccessCuti = window.canAccessCutiRecord;
+      if (typeof origCanAccessCuti === 'function') {
+        window.canAccessCutiRecord = function (c) {
+          if (origCanAccessCuti.apply(this, arguments)) return true;
+          const rule = getActiveUserRoleRule();
+          if (rule && rule.viewAllRiwayat && c) {
+            return matchesScope(resolveCutiSumber(c), rule.scope);
+          }
+          return false;
+        };
+      }
+
+      const origGetPreviewable = window.getPreviewableCutiList;
+      if (typeof origGetPreviewable === 'function') {
+        window.getPreviewableCutiList = function () {
+          const base = origGetPreviewable.apply(this, arguments);
+          const rule = getActiveUserRoleRule();
+          if (rule && rule.viewAllRiwayat && typeof appState !== 'undefined' && Array.isArray(appState.cuti)) {
+            const seen = new Set(base.map(x => x.id));
+            const merged = base.slice();
+            appState.cuti.forEach(c => {
+              if (!seen.has(c.id) && matchesScope(resolveCutiSumber(c), rule.scope)) {
+                seen.add(c.id);
+                merged.push(c);
+              }
+            });
+            return merged;
+          }
+          return base;
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         2. OPSIONAL: AKSES MONITORING PEGAWAI & SISA CUTI (READ-ONLY)
+         ------------------------------------------------------------------- */
+      const origGetVisiblePegawai = window.getVisiblePegawai;
+      if (typeof origGetVisiblePegawai === 'function') {
+        window.getVisiblePegawai = function () {
+          const rule = getActiveUserRoleRule();
+          if (isRoleDashPegawaiActive && rule && rule.viewAllMonitoring && typeof appState !== 'undefined' && Array.isArray(appState.pegawai)) {
+            return appState.pegawai.filter(p => matchesScope(resolvePegawaiSumber(p), rule.scope));
+          }
+          return origGetVisiblePegawai.apply(this, arguments);
+        };
+      }
+
+      const origRenderDashPegawai = window.renderDashboardPegawai;
+      if (typeof origRenderDashPegawai === 'function') {
+        window.renderDashboardPegawai = function () {
+          const rule = getActiveUserRoleRule();
+          if (!rule || !rule.viewAllMonitoring || typeof appState === 'undefined' || appState.isAdmin) {
+            return origRenderDashPegawai.apply(this, arguments);
+          }
+
+          isRoleDashPegawaiActive = true;
+          appState.isAdmin = true; // Sementara sinkron untuk merender filter & paginasi Monitoring
+          try {
+            const res = origRenderDashPegawai.apply(this, arguments);
+            const subEl = document.getElementById('dash-pegawai-subtitle');
+            if (subEl) {
+              subEl.textContent = `Akses Monitoring Khusus (${scopeLabelText(rule.scope)} — Baca Saja).`;
+            }
+
+            // Kunci dropdown sumber jika cakupan bukan ALL
+            const sumberSel = document.getElementById('dash-pegawai-sumber');
+            if (sumberSel && rule.scope !== 'ALL') {
+              sumberSel.value = rule.scope;
+              sumberSel.classList.add('hidden');
+            } else if (sumberSel) {
+              sumberSel.classList.remove('hidden');
+            }
+
+            // Hapus tombol "Ajukan Cuti" untuk baris pegawai lain (hanya aktif di baris diri sendiri)
+            const myId = appState.loggedInUser ? String(appState.loggedInUser.id || '') : '';
+            const tbody = document.getElementById('dash-pegawai-tbody');
+            if (tbody) {
+              tbody.querySelectorAll('button[onclick^="quickAjukanCuti("]').forEach(btn => {
+                const m = (btn.getAttribute('onclick') || '').match(/quickAjukanCuti\('([^']+)'\)/);
+                if (m && m[1] !== myId) {
+                  btn.outerHTML = '<span class="text-[10px] font-semibold text-slate-400">Lihat Saja</span>';
+                }
+              });
+            }
+            return res;
+          } finally {
+            appState.isAdmin = false;
+            isRoleDashPegawaiActive = false;
+          }
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         3. OPSIONAL: AKSES MENU LAPORAN CUTI & EXPORT CSV (BILA DIIZINKAN)
+         ------------------------------------------------------------------- */
+      function runWithTemporaryAdminForLaporan(origFn, ctx, args) {
+        const rule = getActiveUserRoleRule();
+        if (!rule || !rule.viewLaporan || typeof appState === 'undefined' || appState.isAdmin) {
+          return origFn.apply(ctx, args);
+        }
+        appState.isAdmin = true;
+        try {
+          const res = origFn.apply(ctx, args);
+          // Batasi dropdown sumber laporan bila scope bukan ALL
+          const lapSumber = document.getElementById('lap-sumber');
+          if (lapSumber) {
+            if (rule.scope !== 'ALL') {
+              lapSumber.value = rule.scope;
+              lapSumber.disabled = true;
+            } else {
+              lapSumber.disabled = false;
+            }
+          }
+          return res;
+        } finally {
+          appState.isAdmin = false;
+        }
+      }
+
+      ['renderLaporanTab', 'printLaporanCuti', 'exportLaporanCutiCsv'].forEach(fnName => {
+        const orig = window[fnName];
+        if (typeof orig === 'function') {
+          window[fnName] = function () {
+            return runWithTemporaryAdminForLaporan(orig, this, arguments);
+          };
+        }
+      });
+
+      const origSwitchTab = window.switchTab;
+      if (typeof origSwitchTab === 'function') {
+        window.switchTab = function (tabName) {
+          const rule = getActiveUserRoleRule();
+          if (tabName === 'laporan' && rule && rule.viewLaporan && typeof appState !== 'undefined' && !appState.isAdmin) {
+            appState.isAdmin = true;
+            try {
+              const res = origSwitchTab.call(this, 'laporan');
+              return res;
+            } finally {
+              appState.isAdmin = false;
+              if (typeof window.updateAdminUI === 'function') window.updateAdminUI();
+            }
+          }
+          return origSwitchTab.apply(this, arguments);
+        };
+      }
+
+      // Perbarui badge header & visibilitas tab Laporan bagi user dengan role khusus
+      const origUpdateAdminUI = window.updateAdminUI;
+      if (typeof origUpdateAdminUI === 'function') {
+        window.updateAdminUI = function () {
+          const res = origUpdateAdminUI.apply(this, arguments);
+          const rule = getActiveUserRoleRule();
+          if (rule && typeof appState !== 'undefined' && !appState.isAdmin) {
+            const lbl = document.getElementById('active-user-label');
+            if (lbl && appState.loggedInUser) {
+              const baseName = `${appState.loggedInUser.nama} (${appState.loggedInUser.nip || appState.loggedInUser.colB})`;
+              const roleTag = rule.label || 'Akses Khusus';
+              lbl.textContent = `${baseName} • ${roleTag}`;
+            }
+            const lapBtn = document.querySelector('#app-shell nav button[data-tab="laporan"]');
+            if (lapBtn) {
+              lapBtn.classList.toggle('hidden', !rule.viewLaporan);
+            }
+          }
+          return res;
+        };
+      }
+
+      /* -------------------------------------------------------------------
+         4. PANEL PENGATURAN HAK AKSES / ROLE USER DI TAB PENGATURAN (ADMIN)
+         ------------------------------------------------------------------- */
+      function getDraftRoles() {
+        if (!Array.isArray(roleDraftList)) {
+          roleDraftList = getActiveUserRoles().map(r => ({ ...r }));
+        }
+        return roleDraftList;
+      }
+
+      function findEmpNameByNip(rawNip) {
+        const key = normNip(rawNip);
+        if (!key || typeof appState === 'undefined' || !Array.isArray(appState.pegawai)) return '';
+        const emp = appState.pegawai.find(p => normNip(p.nip || p.colB) === key);
+        return emp ? emp.nama : '';
+      }
+
+      function renderAdminUserRolesTable() {
+        const tbody = document.getElementById('ur-admin-tbody');
+        const countEl = document.getElementById('ur-admin-count');
+        if (!tbody) return;
+
+        const list = getDraftRoles();
+        if (countEl) countEl.textContent = `${list.length} User`;
+
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="py-6 text-center text-slate-400">Belum ada user dengan hak akses tambahan.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = list.map(r => {
+          const empName = findEmpNameByNip(r.nip) || 'Pegawai';
+          const perms = [];
+          if (r.viewAllRiwayat) perms.push('<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-[#14532d]">Riwayat Cuti</span>');
+          if (r.viewAllMonitoring) perms.push('<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-100 text-blue-800">Monitoring Sisa</span>');
+          if (r.viewLaporan) perms.push('<span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">Laporan Cuti</span>');
+          const permHtml = perms.length ? perms.join(' ') : '<span class="text-slate-400">-</span>';
+
+          const scopeBadge = r.scope === 'ALL'
+            ? '<span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-sky-100 text-sky-800">Pegawai &amp; PPL</span>'
+            : (r.scope === 'Data_PPL'
+                ? '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">Khusus PPL</span>'
+                : '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-700">Khusus Pegawai</span>');
+
+          return `
+            <tr class="hover:bg-slate-50">
+              <td class="py-2.5 px-3">
+                <div class="font-bold text-slate-900">${esc(empName)}</div>
+                <div class="text-[10px] font-mono text-slate-500">NIP. ${esc(r.nip)}</div>
+              </td>
+              <td class="py-2.5 px-3 font-semibold text-slate-700">${esc(r.label)}</td>
+              <td class="py-2.5 px-3 text-center whitespace-nowrap">${scopeBadge}</td>
+              <td class="py-2.5 px-3"><div class="flex flex-wrap gap-1">${permHtml}</div></td>
+              <td class="py-2.5 px-3 text-right whitespace-nowrap">
+                <button type="button" onclick="editUserRoleDraft('${esc(r.nip)}')" class="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-bold cursor-pointer mr-1" title="Edit Role">
+                  <i class="fa-solid fa-pen"></i>
+                </button>
+                <button type="button" onclick="removeUserRoleDraft('${esc(r.nip)}')" class="px-2 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold cursor-pointer" title="Hapus Role">
+                  <i class="fa-solid fa-trash"></i>
+                </button>
+              </td>
+            </tr>`;
+        }).join('');
+      }
+
+      window.onSelectUserRolePegawai = function (pegawaiId) {
+        if (!pegawaiId || typeof appState === 'undefined') return;
+        const emp = (appState.pegawai || []).find(p => p.id === pegawaiId);
+        if (!emp) return;
+        const nipEl = document.getElementById('ur-input-nip');
+        const lblEl = document.getElementById('ur-input-label');
+        if (nipEl) nipEl.value = emp.nip || emp.colB || '';
+        if (lblEl && !lblEl.value.trim()) lblEl.value = emp.jabatan || 'Monitoring Cuti';
+      };
+
+      window.addOrUpdateUserRoleDraft = function () {
+        const nip = String(document.getElementById('ur-input-nip')?.value || '').trim();
+        const label = String(document.getElementById('ur-input-label')?.value || '').trim() || 'Role Khusus';
+        const scope = sanitizeScope(document.getElementById('ur-input-scope')?.value);
+        const viewAllRiwayat = Boolean(document.getElementById('ur-chk-riwayat')?.checked);
+        const viewAllMonitoring = Boolean(document.getElementById('ur-chk-monitoring')?.checked);
+        const viewLaporan = Boolean(document.getElementById('ur-chk-laporan')?.checked);
+
+        if (!nip) {
+          toast('Pilih pegawai atau masukkan NIP terlebih dahulu.', 'warning');
+          return;
+        }
+        if (!viewAllRiwayat && !viewAllMonitoring && !viewLaporan) {
+          toast('Centang minimal satu hak akses tambahan.', 'warning');
+          return;
+        }
+
+        const list = getDraftRoles();
+        const key = normNip(nip);
+        const item = { nip, label, scope, viewAllRiwayat, viewAllMonitoring, viewLaporan };
+        const idx = list.findIndex(x => normNip(x.nip) === key);
+        if (idx >= 0) list[idx] = item;
+        else list.push(item);
+
+        roleDraftList = sanitizeRoleArray(list);
+        document.getElementById('ur-input-select').value = '';
+        document.getElementById('ur-input-nip').value = '';
+        document.getElementById('ur-input-label').value = '';
+        renderAdminUserRolesTable();
+        toast('Role user ditambahkan ke daftar. Klik "Simpan Hak Akses ke Spreadsheet" untuk menyimpan permanen.', 'info');
+      };
+
+      window.editUserRoleDraft = function (rawNip) {
+        const key = normNip(rawNip);
+        const item = getDraftRoles().find(x => normNip(x.nip) === key);
+        if (!item) return;
+        document.getElementById('ur-input-nip').value = item.nip;
+        document.getElementById('ur-input-label').value = item.label;
+        document.getElementById('ur-input-scope').value = item.scope;
+        document.getElementById('ur-chk-riwayat').checked = Boolean(item.viewAllRiwayat);
+        document.getElementById('ur-chk-monitoring').checked = Boolean(item.viewAllMonitoring);
+        document.getElementById('ur-chk-laporan').checked = Boolean(item.viewLaporan);
+
+        if (typeof appState !== 'undefined' && Array.isArray(appState.pegawai)) {
+          const emp = appState.pegawai.find(p => normNip(p.nip || p.colB) === key);
+          const sel = document.getElementById('ur-input-select');
+          if (sel) sel.value = emp ? emp.id : '';
+        }
+        document.getElementById('ur-input-nip')?.focus();
+      };
+
+      window.removeUserRoleDraft = function (rawNip) {
+        const key = normNip(rawNip);
+        roleDraftList = getDraftRoles().filter(x => normNip(x.nip) !== key);
+        renderAdminUserRolesTable();
+      };
+
+      window.saveUserRolesToSpreadsheet = async function () {
+        if (typeof appState === 'undefined' || !appState.isAdmin) return;
+        const cleanList = sanitizeRoleArray(getDraftRoles());
+        const payload = Object.assign({}, appState.settings || {}, {
+          userRolesJson: JSON.stringify(cleanList),
+        });
+        delete payload.userRolesList;
+        delete payload.hariLiburList;
+
+        const ok = await window.postToSpreadsheetAndResync(
+          'saveSettings',
+          payload,
+          'Menyimpan pengaturan Hak Akses / Role User ke Google Spreadsheet...'
+        );
+        if (ok) {
+          roleDraftList = null;
+          toast(`Hak akses untuk ${cleanList.length} user berhasil disimpan ke Google Spreadsheet!`, 'success');
+        }
+      };
+
+      function ensureUserRoleSettingsCard() {
+        const container = document.getElementById('settings-admin-content');
+        if (!container) return;
+
+        let card = document.getElementById('user-roles-settings-card');
+        if (!card) {
+          card = document.createElement('div');
+          card.id = 'user-roles-settings-card';
+          card.className = 'bg-white rounded-2xl border-2 border-emerald-200 shadow-sm overflow-hidden';
+          card.innerHTML = `
+            <div class="bg-emerald-50/90 border-b border-emerald-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
+              <div>
+                <h2 class="text-sm font-extrabold text-[#14532d] flex items-center gap-2">
+                  <i class="fa-solid fa-user-shield text-emerald-700"></i>
+                  <span>Pengaturan Hak Akses &amp; Role User (Per NIP)</span>
+                </h2>
+                <p class="text-[11px] text-slate-600 mt-0.5">
+                  Berikan izin akses tambahan (seperti <strong>Riwayat Data Cuti Pegawai &amp; PPL</strong>) kepada NIP tertentu tanpa memberikan akses penuh Admin.
+                </p>
+              </div>
+              <button
+                type="button"
+                onclick="saveUserRolesToSpreadsheet()"
+                class="px-4 py-2 rounded-xl bg-[#14532d] hover:bg-[#166534] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                <i class="fa-solid fa-floppy-disk"></i>
+                <span>Simpan Hak Akses ke Spreadsheet</span>
+              </button>
+            </div>
+
+            <div class="p-5 space-y-4">
+              <!-- Form Tambah / Ubah Role User -->
+              <div class="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+                <div class="grid grid-cols-1 md:grid-cols-12 gap-3">
+                  <div class="md:col-span-4">
+                    <label for="ur-input-select" class="block text-[11px] font-bold text-slate-700 mb-1">Pilih Cepat Pegawai</label>
+                    <select id="ur-input-select" onchange="onSelectUserRolePegawai(this.value)" class="w-full px-3 py-2 text-xs font-semibold rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#166534]">
+                      <option value="">-- Pilih dari Data Pegawai --</option>
+                    </select>
+                  </div>
+                  <div class="md:col-span-3">
+                    <label for="ur-input-nip" class="block text-[11px] font-bold text-slate-700 mb-1">NIP User *</label>
+                    <input type="text" id="ur-input-nip" placeholder="Contoh: 197509142003122001" class="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#166534]" />
+                  </div>
+                  <div class="md:col-span-3">
+                    <label for="ur-input-label" class="block text-[11px] font-bold text-slate-700 mb-1">Nama Role / Jabatan</label>
+                    <input type="text" id="ur-input-label" placeholder="Contoh: Kepala Bagian TU" class="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#166534]" />
+                  </div>
+                  <div class="md:col-span-2">
+                    <label for="ur-input-scope" class="block text-[11px] font-bold text-slate-700 mb-1">Cakupan Data</label>
+                    <select id="ur-input-scope" class="w-full px-3 py-2 text-xs font-semibold rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#166534]">
+                      <option value="ALL">Pegawai &amp; PPL</option>
+                      <option value="Data_Pegawai">Pegawai Saja</option>
+                      <option value="Data_PPL">PPL Saja</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-1">
+                  <div class="flex flex-wrap items-center gap-3 text-xs">
+                    <label class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer">
+                      <input type="checkbox" id="ur-chk-riwayat" checked class="w-4 h-4 accent-[#14532d]" />
+                      <span class="font-bold text-slate-800">Riwayat Data Cuti + Pratinjau</span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer">
+                      <input type="checkbox" id="ur-chk-monitoring" class="w-4 h-4 accent-[#14532d]" />
+                      <span class="font-semibold text-slate-700">Monitoring Sisa Cuti</span>
+                    </label>
+                    <label class="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer">
+                      <input type="checkbox" id="ur-chk-laporan" class="w-4 h-4 accent-[#14532d]" />
+                      <span class="font-semibold text-slate-700">Menu Laporan Cuti</span>
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    onclick="addOrUpdateUserRoleDraft()"
+                    class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <i class="fa-solid fa-plus"></i>
+                    <span>Tambah / Perbarui ke Daftar</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Daftar User Aktif -->
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-extrabold text-slate-700">Daftar User dengan Hak Akses Tambahan:</span>
+                <span id="ur-admin-count" class="text-xs font-extrabold text-[#14532d] bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-xl">0 User</span>
+              </div>
+
+              <div class="overflow-x-auto rounded-xl border border-slate-200">
+                <table class="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr class="bg-slate-100 text-slate-600 border-b border-slate-200 uppercase text-[10px] font-bold">
+                      <th class="py-2 px-3">Pegawai &amp; NIP</th>
+                      <th class="py-2 px-3">Nama Role</th>
+                      <th class="py-2 px-3 text-center">Cakupan Data</th>
+                      <th class="py-2 px-3">Hak Akses Aktif</th>
+                      <th class="py-2 px-3 text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ur-admin-tbody" class="divide-y divide-slate-100"></tbody>
+                </table>
+              </div>
+            </div>
+          `;
+
+          const firstForm = container.querySelector('form');
+          if (firstForm) firstForm.insertAdjacentElement('afterend', card);
+          else container.prepend(card);
+        }
+
+        // Isi dropdown daftar pegawai
+        const sel = document.getElementById('ur-input-select');
+        if (sel && typeof appState !== 'undefined' && Array.isArray(appState.pegawai)) {
+          sel.innerHTML = '<option value="">-- Pilih dari Data Pegawai --</option>' +
+            appState.pegawai.map(p =>
+              `<option value="${esc(p.id)}">${esc(p.nama)} — ${esc(p.nip || p.colB || '-')}</option>`
+            ).join('');
+        }
+
+        roleDraftList = getActiveUserRoles().map(r => ({ ...r }));
+        renderAdminUserRolesTable();
+      }
+
+      /* -------------------------------------------------------------------
+         5. HOOK SPREADSHEET SYNC & SETTINGS
+         ------------------------------------------------------------------- */
+      const origNorm = window.normalizeSpreadsheetPayload;
+      if (typeof origNorm === 'function') {
+        window.normalizeSpreadsheetPayload = function (raw) {
+          const res = origNorm.apply(this, arguments);
+          const root = (raw && typeof raw === 'object' && raw.data && typeof raw.data === 'object') ? raw.data : (raw || {});
+          const rawSet = root.settings || root.pengaturan || root.Settings || root.Pengaturan || {};
+          const sObj = {};
+          if (Array.isArray(rawSet)) {
+            rawSet.forEach(item => {
+              if (item && typeof item === 'object') {
+                const k = item.key || item.Key || item[0];
+                const v = item.value !== undefined ? item.value : (item.Value !== undefined ? item.Value : item[1]);
+                if (k) sObj[String(k).trim()] = v;
+              }
+            });
+          } else if (rawSet && typeof rawSet === 'object') {
+            Object.assign(sObj, rawSet);
+          }
+
+          const list = parseRolesFromSettings(sObj);
+          res.settings.userRolesJson = JSON.stringify(list);
+          res.settings.userRolesList = list;
+          return res;
+        };
+      }
+
+      const origPost = window.postToSpreadsheetAndResync;
+      if (typeof origPost === 'function') {
+        window.postToSpreadsheetAndResync = function (action, payload, loadingMsg) {
+          if (action === 'saveSettings' && payload && typeof payload === 'object') {
+            if (payload.userRolesJson === undefined) {
+              payload.userRolesJson = JSON.stringify(getActiveUserRoles());
+            }
+            delete payload.userRolesList;
+          }
+          return origPost.call(this, action, payload, loadingMsg);
+        };
+      }
+
+      const origRenderSettings = window.renderSettingsTab;
+      if (typeof origRenderSettings === 'function') {
+        window.renderSettingsTab = function () {
+          const res = origRenderSettings.apply(this, arguments);
+          ensureUserRoleSettingsCard();
+          return res;
+        };
+      }
+
+      setTimeout(() => {
+        if (typeof appState !== 'undefined' && appState.authRole) {
+          if (typeof window.updateAdminUI === 'function') window.updateAdminUI();
+          if (appState.activeTab === 'dashboard') {
+            if (typeof window.renderDashboardCuti === 'function') window.renderDashboardCuti();
+            if (typeof window.renderDashboardPegawai === 'function') window.renderDashboardPegawai();
+          }
+          if (appState.activeTab === 'pengaturan') ensureUserRoleSettingsCard();
+        }
+      }, 200);
+    })();
+  </script>
+  <!-- =====================================================================
+       MODUL KOSONGKAN DEFAULT ALAMAT SELAMA MENJALANKAN CUTI (WAJIB DIISI)
+       ===================================================================== -->
+  <script>
+    (function () {
+      'use strict';
+
+      const origOnSelectPegawai = window.onSelectPegawaiForm;
+      if (typeof origOnSelectPegawai === 'function') {
+        window.onSelectPegawaiForm = function () {
+          const alamatEl = document.getElementById('f-alamat-cuti');
+          const beforeVal = alamatEl ? alamatEl.value : '';
+          const res = origOnSelectPegawai.apply(this, arguments);
+          // Jangan isi otomatis dari alamat domisili; biarkan kosong & tetap wajib diisi
+          if (alamatEl) {
+            alamatEl.value = beforeVal;
+            alamatEl.required = true;
+          }
+          return res;
+        };
+      }
+
+      // Bersihkan jika saat inisialisasi awal sempat terisi sama persis dengan domisili (bukan mode Edit)
+      setTimeout(() => {
+        const idEl = document.getElementById('f-id');
+        const alamatEl = document.getElementById('f-alamat-cuti');
+        const domEl = document.getElementById('f-domisili');
+        if (alamatEl) alamatEl.required = true;
+        if (alamatEl && domEl && (!idEl || !idEl.value)) {
+          const curA = alamatEl.value.trim();
+          const curD = domEl.value.trim();
+          if (curA && curD && curA === curD) {
+            alamatEl.value = '';
+          }
+        }
+      }, 150);
+    })();
+  </script>
+<!-- =====================================================================
+       MODUL KOSONGKAN DEFAULT ALAMAT & NO. TELP SELAMA CUTI (WAJIB DIISI)
+       ===================================================================== -->
+  <script>
+    (function () {
+      'use strict';
+
+      const origOnSelectPegawai = window.onSelectPegawaiForm;
+      if (typeof origOnSelectPegawai === 'function') {
+        window.onSelectPegawaiForm = function () {
+          const alamatEl = document.getElementById('f-alamat-cuti');
+          const telpEl = document.getElementById('f-telp');
+          const beforeAlamat = alamatEl ? alamatEl.value : '';
+          const beforeTelp = telpEl ? telpEl.value : '';
+
+          const res = origOnSelectPegawai.apply(this, arguments);
+
+          // Jangan isi otomatis dari domisili & telp master; biarkan kosong & tetap wajib diisi
+          if (alamatEl) {
+            alamatEl.value = beforeAlamat;
+            alamatEl.required = true;
+          }
+          if (telpEl) {
+            telpEl.value = beforeTelp;
+            telpEl.required = true;
+          }
+          return res;
+        };
+      }
+
+      // Pengaman tambahan jika sempat terisi otomatis saat inisialisasi awal (bukan mode Edit)
+      setTimeout(() => {
+        const idEl = document.getElementById('f-id');
+        const alamatEl = document.getElementById('f-alamat-cuti');
+        const telpEl = document.getElementById('f-telp');
+        const domEl = document.getElementById('f-domisili');
+
+        if (alamatEl) alamatEl.required = true;
+        if (telpEl) telpEl.required = true;
+
+        if (!idEl || !idEl.value) {
+          if (alamatEl && domEl) {
+            const curA = alamatEl.value.trim();
+            const curD = domEl.value.trim();
+            if (curA && curD && curA === curD) {
+              alamatEl.value = '';
+            }
+          }
+          if (telpEl && typeof window.getCurrentFormPegawai === 'function') {
+            const emp = window.getCurrentFormPegawai();
+            const curT = telpEl.value.trim();
+            const empT = emp && emp.telp ? String(emp.telp).trim() : '';
+            if (curT && empT && curT === empT) {
+              telpEl.value = '';
+            }
+          }
+        }
+      }, 150);
+    })();
+  </script>
 
 </body>
 </html>
