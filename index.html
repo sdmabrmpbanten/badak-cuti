@@ -18562,6 +18562,162 @@
       }, 150);
     })();
   </script>
+  <!-- =========================================================================
+     BAGIAN 2: TEMPEL DI index.html BADAK CUTI (tepat di atas tag </body>)
+     Khusus Cloudflare Pages (https://badak-cuti.pages.dev/) / GitHub Pages
+     Fungsi:
+       - Membaca parameter ?nip=... dari URL segera saat halaman dibuka
+       - Menunggu otomatis sampai layar "Menyinkronkan data..." selesai dan
+         form login "Masuk Pegawai" benar-benar tampil di layar
+       - Mengisi input NIP secara aman (kompatibel HTML biasa & React) lalu
+         otomatis menekan tombol "Masuk Pegawai"
+       - Tetap mendukung auto-login saat Paste (Ctrl+V) jika dibuka manual
+     ========================================================================= -->
+<script>
+(function initBadakCutiAutoLoginHelper() {
+  'use strict';
+
+  let hasAutoSubmitted = false;
+
+  // Helper mengisi nilai input secara aman (kompatibel DOM standar maupun React)
+  function setInputValueSafely(inputEl, value) {
+    if (!inputEl) return;
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+      if (descriptor && typeof descriptor.set === 'function') {
+        descriptor.set.call(inputEl, value);
+      } else {
+        inputEl.value = value;
+      }
+    } catch (_) {
+      inputEl.value = value;
+    }
+    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  // Pastikan elemen benar-benar tampil di layar (bukan tersembunyi di balik loading)
+  function isVisible(el) {
+    return Boolean(el && el.offsetParent !== null && !el.disabled);
+  }
+
+  // Cari kolom input NIP yang sedang tampil di halaman login BADAK Cuti
+  function findNipInput() {
+    const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+    return (
+      inputs.find(el => {
+        const meta = ((el.placeholder || '') + ' ' + (el.id || '') + ' ' + (el.name || '')).toLowerCase();
+        return meta.includes('nip');
+      }) || null
+    );
+  }
+
+  // Cari tombol "Masuk Pegawai" yang sedang tampil
+  function findLoginButton() {
+    const buttons = Array.from(document.querySelectorAll('button')).filter(isVisible);
+    return (
+      buttons.find(btn => (btn.textContent || '').toLowerCase().includes('masuk pegawai')) ||
+      buttons.find(btn => btn.type === 'submit') ||
+      null
+    );
+  }
+
+  // Cek apakah proses sinkronisasi data spreadsheet BADAK Cuti sudah selesai
+  function isSyncReady() {
+    const bodyText = (document.body && document.body.textContent ? document.body.textContent : '').toLowerCase();
+    return (
+      bodyText.includes('live sync aktif') ||
+      bodyText.includes('data pegawai terdaftar') ||
+      bodyText.includes('masuk ke portal badak cuti')
+    );
+  }
+
+  // Ambil parameter ?nip= dari URL (mendukung query ?nip=... maupun hash #nip=...)
+  function getNipFromUrl() {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      let raw = sp.get('nip') || '';
+      if (!raw && window.location.hash) {
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        raw = hashParams.get('nip') || '';
+      }
+      return String(raw).replace(/\D/g, '');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // Tunggu sampai form login muncul & data siap, lalu isi NIP dan klik Masuk Pegawai
+  function waitAndAutoLogin(nipValue) {
+    if (hasAutoSubmitted) return;
+    const cleanNip = String(nipValue || '').replace(/\D/g, '');
+    if (cleanNip.length < 15) return;
+
+    console.info('[BADAK Cuti AutoLogin] Parameter NIP terdeteksi, menunggu form login siap...');
+
+    let attempts = 0;
+    const maxAttempts = 60; // Menunggu hingga ~24 detik selama sinkronisasi Spreadsheet
+
+    const poll = () => {
+      if (hasAutoSubmitted) return;
+      attempts++;
+
+      const inputEl = findNipInput();
+      const loginBtn = findLoginButton();
+
+      if (inputEl && loginBtn && (isSyncReady() || attempts >= 15)) {
+        hasAutoSubmitted = true;
+        setInputValueSafely(inputEl, cleanNip);
+        console.info('[BADAK Cuti AutoLogin] Mengisi NIP dan menekan tombol Masuk Pegawai...');
+
+        setTimeout(() => {
+          try {
+            loginBtn.click();
+          } catch (err) {
+            console.error('[BADAK Cuti AutoLogin] Gagal klik tombol login:', err);
+          }
+        }, 250);
+        return;
+      }
+
+      if (attempts < maxAttempts) {
+        setTimeout(poll, 400);
+      } else {
+        console.warn('[BADAK Cuti AutoLogin] Timeout: form login atau tombol Masuk Pegawai tidak ditemukan.');
+      }
+    };
+
+    poll();
+  }
+
+  function startBadakCutiHelper() {
+    console.info('[BADAK Cuti AutoLogin] Skrip penerima aktif.');
+
+    // 1. Prioritas utama: cek ?nip= di URL tanpa berhenti lebih awal saat layar masih loading
+    const urlNip = getNipFromUrl();
+    if (urlNip.length >= 15) {
+      waitAndAutoLogin(urlNip);
+    }
+
+    // 2. Dukungan delegasi Paste (Ctrl+V) untuk login manual (bekerja meski input muncul belakangan)
+    document.addEventListener('paste', (e) => {
+      const target = e.target;
+      if (!target || target.tagName !== 'INPUT') return;
+      const pasted = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+      const clean = pasted.replace(/\D/g, '');
+      if (clean.length >= 15) {
+        setTimeout(() => waitAndAutoLogin(clean), 150);
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startBadakCutiHelper);
+  } else {
+    startBadakCutiHelper();
+  }
+})();
+</script>
 
 </body>
 </html>
